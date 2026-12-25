@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" fill="#33DD99">
+  <!-- 32 px and below: same 8x8 grid as app.svg, tighter corner radii -->
+  <path fill-rule="evenodd" d="M0 10A10 10 0 0 1 10 0H54A10 10 0 0 1 64 10V64H124A84 84 0 0 1 208 148V172A84 84 0 0 1 124 256H28A28 28 0 0 1 0 228ZM72 128A8 8 0 0 0 64 136V184A8 8 0 0 0 72 192H120A8 8 0 0 0 128 184V136A8 8 0 0 0 120 128Z"/>
+  <rect x="192" y="0" width="64" height="64" rx="10"/>
+</svg>

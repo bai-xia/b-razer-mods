@@ -1,0 +1,781 @@
+// 配色和控件。控件都是受控的：只显示传进来的值，操作时发 changed，不自己改值。
+import { Palette } from "std-widgets.slint";
+
+export global T {
+    out property <bool> dark: Palette.color-scheme == ColorScheme.dark;
+    out property <color> rail: dark ? #131417 : #f8f8f9;
+    out property <color> page: dark ? #1a1b1e : #f0f0f3;
+    out property <color> card: dark ? #232428 : #ffffff;
+    out property <color> line: dark ? #303238 : #e4e5e9;
+    out property <color> field: dark ? #2d2f35 : #eeeff2;
+    out property <color> field-line: dark ? #474a52 : #cbced5;
+    out property <color> raised: dark ? #4b4e57 : #ffffff;
+    out property <color> hover: dark ? #ffffff12 : #0000000d;
+    out property <color> track: dark ? #44474f : #d3d6dc;
+    out property <color> pop: dark ? #2a2c31 : #ffffff;
+    out property <color> text: dark ? #f0f0f2 : #18191c;
+    out property <color> dim: dark ? #a5a8b0 : #5a5e67;
+    // 选中、开启、已完成、偏离原厂多少，以及主按钮。和图标同色；在白底上太淡，不要用来写字
+    out property <color> accent: #33dd99;
+    out property <color> accent-hot: dark ? #5ce8b0 : #28c988;
+    out property <color> on-accent: #06281a;
+    // 真正的警告和错误
+    out property <color> warn: dark ? #f0c24a : #7d5c00;
+    out property <color> warn-bg: dark ? #2f2a18 : #fdf4d7;
+    out property <color> bad: dark ? #ff8797 : #b5183b;
+    out property <color> shade: dark ? #00000080 : #1a1f2b33;
+    out property <string> digits: "Segoe UI";
+    in-out property <length> view;      // 窗口高度，下拉列表据此决定往哪边开
+    // 内容最宽 1080，窗口再宽就居中
+    public pure function gutter(width: length) -> length { return max(28px, (width - 1080px) / 2); }
+}
+
+// 滚动区，自带一条看得清又不抢眼的滚动条
+export component Scroll {
+    in property <length> content-height;
+    in property <bool> edge;            // 滚动后在顶上画一条线
+    in-out property <length> content-y <=> view.content-y;
+    property <length> slack: content-height - self.height;
+    horizontal-stretch: 1;
+    vertical-stretch: 1;
+    view := Flickable {
+        x: 0;           // 有了坐标，内容的大小就不会反过来影响滚动区
+        y: 0;
+        mouse-drag-pan-enabled: false;
+        content-width: self.width;
+        content-height: root.content-height;
+        @children
+    }
+    if root.edge && root.content-y < -1px: Rectangle { x: 0; y: 0; width: 100%; height: 1px; background: T.line; }
+    if slack > 1px: bar := TouchArea {
+        x: root.width - 10px;
+        y: -root.content-y / slack * (root.height - self.height);
+        width: 9px;
+        height: max(32px, root.height * (root.height / root.content-height));
+        moved => {
+            root.content-y = -((self.y + self.mouse-y - self.pressed-y) / (root.height - self.height) * slack).clamp(0px, slack);
+        }
+        Rectangle {
+            x: parent.width - self.width - 1px;
+            width: bar.has-hover || bar.pressed ? 6px : 4px;
+            border-radius: self.width / 2;
+            background: T.dim.with-alpha(bar.has-hover || bar.pressed ? 0.75 : 0.4);
+        }
+    }
+}
+
+export component Icon inherits Image {
+    in property <length> size: 18px;
+    width: size;
+    height: size;
+    colorize: T.text;
+}
+
+// 键盘焦点框，只在用 Tab 走到时出现
+component Ring inherits Rectangle {
+    in property <bool> on;
+    in property <length> radius: 8px;
+    if on: Rectangle {
+        x: -3px;
+        y: -3px;
+        width: root.width + 6px;
+        height: root.height + 6px;
+        border-radius: root.radius + 3px;
+        border-width: 2px;
+        border-color: T.text;
+    }
+}
+
+// 能点、能用键盘触发的区域
+export component Press inherits TouchArea {
+    in property <length> radius: 8px;
+    out property <bool> focused <=> fs.has-focus;
+    callback act;
+    callback down;
+    callback key(event: KeyEvent) -> EventResult;
+    private property <bool> tabbed;
+    forward-focus: fs;
+    mouse-cursor: MouseCursor.pointer;
+    clicked => { root.act(); }
+    pointer-event(e) => {
+        if (e.kind == PointerEventKind.down && e.button == PointerEventButton.left) { fs.focus(); root.tabbed = false; root.down(); }
+    }
+    key(e) => { reject }
+    fs := FocusScope {
+        x: 0;
+        width: 0px;     // 不接鼠标；读屏软件设焦点时仍然认它
+        enabled: root.enabled;
+        focus-gained(why) => { if (why != FocusReason.popup-activation && why != FocusReason.window-activation) { root.tabbed = true; } }
+        key-pressed(e) => {
+            if (!root.enabled) { return reject; }
+            if (e.text == " " || e.text == Key.Return) { root.act(); return accept; }
+            return root.key(e);
+        }
+    }
+    @children
+    Ring { on: fs.has-focus && root.tabbed; radius: root.radius; }
+}
+
+export enum Kind { normal, primary, quiet }
+export component Button {
+    in property <string> text;
+    in property <Kind> kind;
+    in property <image> icon;
+    in property <bool> enabled: true;
+    callback clicked;
+    forward-focus: ta;
+    min-height: 34px;
+    max-height: 34px;
+    horizontal-stretch: 0;
+    property <bool> lit: kind == Kind.primary && enabled;
+    property <color> ink: lit ? T.on-accent : enabled ? T.text : T.dim.with-alpha(0.7);
+    accessible-role: button;
+    accessible-label: text;
+    accessible-enabled: enabled;
+    accessible-action-default => { if (root.enabled) { root.clicked(); } }
+    Rectangle {
+        border-radius: 7px;
+        background: lit ? (ta.has-hover ? T.accent-hot : T.accent)
+            : ta.has-hover ? T.field.mix(T.text, 0.92) : root.kind == Kind.quiet ? transparent : T.field;
+        border-width: root.kind == Kind.normal ? 1px : 0px;
+        border-color: root.enabled ? T.field-line : T.field-line.with-alpha(0.55);
+        animate background { duration: 120ms; }
+        HorizontalLayout {
+            padding-left: root.icon.width > 0 ? 11px : 16px;
+            padding-right: 16px;
+            spacing: 7px;
+            alignment: center;
+            if root.icon.width > 0: VerticalLayout {
+                alignment: center;
+                Icon { size: 16px; source: root.icon; colorize: root.ink; }
+            }
+            Text {
+                text: root.text;
+                color: root.ink;
+                font-weight: root.kind == Kind.primary ? 700 : 400;
+                vertical-alignment: center;
+            }
+        }
+    }
+    ta := Press { enabled: root.enabled; act => { root.clicked(); } }
+}
+
+// 只有图标的小按钮，说明放在提示气泡里
+export component Tool {
+    in property <string> text;
+    in property <image> icon;
+    in property <bool> enabled: true;
+    out property <bool> hot: ta.has-hover || ta.focused;
+    callback clicked;
+    width: 26px;
+    height: 26px;
+    opacity: enabled ? 1 : 0.42;
+    accessible-role: button;
+    accessible-label: text;
+    accessible-enabled: enabled;
+    accessible-action-default => { if (root.enabled) { root.clicked(); } }
+    Rectangle { border-radius: 6px; background: ta.has-hover ? T.hover : transparent; }
+    Icon { size: 14px; source: root.icon; colorize: ta.has-hover ? T.text : T.dim; }
+    ta := Press { enabled: root.enabled; radius: 6px; act => { root.clicked(); } }
+    Tooltip { text: @markdown("\{root.text}"); }
+}
+
+export component Switch {
+    in property <string> label;
+    in property <bool> on;
+    in property <bool> enabled: true;
+    callback changed(on: bool);
+    width: 40px;
+    height: 22px;
+    opacity: enabled ? 1 : 0.5;
+    accessible-role: switch;
+    accessible-label: label;
+    accessible-checkable: true;
+    accessible-checked: on;
+    accessible-enabled: enabled;
+    accessible-action-default => { if (root.enabled) { root.changed(!root.on); } }
+    Rectangle {
+        border-radius: 11px;
+        background: root.on ? T.accent : T.track;
+        animate background { duration: 120ms; }
+        Rectangle {
+            x: root.on ? parent.width - self.width - 3px : 3px;
+            width: 16px;
+            height: 16px;
+            border-radius: 8px;
+            background: !T.dark ? #ffffff : root.on ? T.on-accent : #d9dbdf;
+            animate x { duration: 120ms; easing: ease-out; }
+        }
+    }
+    Press { enabled: root.enabled; radius: 11px; act => { root.changed(!root.on); } }
+}
+
+export component Segments {
+    in property <string> label;
+    in property <[string]> items;
+    in property <int> current: -1;
+    in property <bool> enabled: true;
+    in property <bool> digits;
+    callback picked(index: int);
+    property <length> cell: (self.width - 6px) / max(items.length, 1);
+    function pick(index: int) { if (index != root.current) { root.picked(index); } }
+    min-height: 36px;
+    max-height: 36px;
+    min-width: 160px;
+    opacity: enabled ? 1 : 0.55;
+    accessible-role: radio-group;
+    accessible-label: label;
+    accessible-delegate-focus: current;
+    Rectangle {
+        border-radius: 8px;
+        background: T.field;
+    }
+    Rectangle {
+        visible: root.current >= 0;
+        x: 3px + root.cell * max(root.current, 0);
+        y: 3px;
+        width: root.cell;
+        height: parent.height - 6px;
+        border-radius: 6px;
+        background: T.raised;
+        drop-shadow-blur: 4px;
+        drop-shadow-offset-y: 1px;
+        drop-shadow-color: #00000030;
+        animate x { duration: 120ms; easing: ease-out; }
+    }
+    ta := Press {
+        enabled: root.enabled;
+        radius: 8px;
+        act => { }
+        down => { root.pick(floor((self.mouse-x - 3px) / root.cell).clamp(0, root.items.length - 1)); }
+        key(e) => {
+            if (e.text == Key.LeftArrow || e.text == Key.UpArrow) { root.pick(max(root.current - 1, 0)); return accept; }
+            if (e.text == Key.RightArrow || e.text == Key.DownArrow) { root.pick(min(root.current + 1, root.items.length - 1)); return accept; }
+            return reject;
+        }
+    }
+    for item[i] in root.items: Text {
+        x: 3px + root.cell * i;
+        y: 0;
+        width: root.cell;
+        height: 100%;
+        text: item;
+        overflow: elide;
+        font-family: root.digits ? T.digits : "";
+        color: i == root.current || (ta.has-hover && floor((ta.mouse-x - 3px) / root.cell) == i) ? T.text : T.dim;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        accessible-role: radio-button;
+        accessible-label: item;
+        accessible-checkable: true;
+        accessible-checked: i == root.current;
+        accessible-enabled: root.enabled;
+        accessible-action-default => { if (root.enabled) { root.pick(i); } }
+    }
+}
+
+export component Slide {
+    in property <string> label;
+    in property <float> value;
+    in property <float> lo;
+    in property <float> hi;
+    in property <float> step: 1;
+    in property <float> limit: hi;     // 滑块画到 hi，但最多只能拖到这里
+    in property <float> from: lo;      // 从哪里开始着色
+    in property <float> stock: -10000;  // 原厂值，在轨道下标出来
+    in property <bool> log;             // 对数刻度
+    in property <bool> enabled: true;
+    callback changed(value: float);
+    pure function place(v: float) -> float {
+        return (log ? ln(max(v, lo) / lo) / ln(hi / lo) : (v - lo) / (hi - lo)).clamp(0, 1);
+    }
+    function drag(x: length) {
+        put(((x - 8px) / (root.width - 16px)).clamp(0, 1));
+    }
+    function put(t: float) {
+        move-to(log ? lo * exp(t * ln(hi / lo)) : lo + t * (hi - lo));
+    }
+    function move-to(v: float) {
+        root.changed((round(v / step) * step).clamp(lo, limit));
+    }
+    property <bool> marked: stock > -10000;
+    property <length> mid: 17px;
+    min-height: marked ? 44px : 34px;
+    max-height: self.min-height;
+    min-width: 90px;
+    opacity: enabled ? 1 : 0.55;
+    accessible-role: slider;
+    accessible-label: label;
+    accessible-value: value;
+    accessible-value-minimum: lo;
+    accessible-value-maximum: limit;
+    accessible-value-step: step;
+    accessible-enabled: enabled;
+    accessible-action-set-value(v) => { if (root.enabled && v.is-float()) { root.move-to(v.to-float()); } }
+    accessible-action-increment => { if (root.enabled) { root.move-to(root.value + root.step); } }
+    accessible-action-decrement => { if (root.enabled) { root.move-to(root.value - root.step); } }
+    property <length> at: 8px + (self.width - 16px) * place(value);
+    property <length> zero: 8px + (self.width - 16px) * place(from);
+    ta := Press {
+        enabled: root.enabled;
+        radius: 8px;
+        act => { }
+        moved => { if (self.pressed) { root.drag(self.mouse-x); } }
+        down => { root.drag(self.mouse-x); }
+        key(e) => {
+            if (e.text == Key.LeftArrow || e.text == Key.DownArrow) { root.move-to(root.value - root.step); return accept; }
+            if (e.text == Key.RightArrow || e.text == Key.UpArrow) { root.move-to(root.value + root.step); return accept; }
+            if (e.text == Key.PageDown) { root.move-to(root.value - 10 * root.step); return accept; }
+            if (e.text == Key.PageUp) { root.move-to(root.value + 10 * root.step); return accept; }
+            if (e.text == Key.Home) { root.move-to(root.lo); return accept; }
+            if (e.text == Key.End) { root.move-to(root.limit); return accept; }
+            return reject;
+        }
+    }
+    Rectangle { x: 6px; y: mid - 2px; width: parent.width - 12px; height: 4px; border-radius: 2px; background: T.track; }
+    Rectangle {
+        x: min(root.at, root.zero) - (root.zero < 9px ? 2px : 0px);
+        y: mid - 2px;
+        width: abs(root.at - root.zero);
+        height: 4px;
+        border-radius: 2px;
+        background: root.enabled ? T.accent : T.dim;
+    }
+    if marked: Rectangle {
+        property <length> at: 8px + (root.width - 16px) * root.place(root.stock);
+        Rectangle { x: parent.at - 1px; y: mid - 6px; width: 2px; height: 12px; border-radius: 1px; background: T.dim; }
+        note := Text {
+            x: (parent.at - self.width / 2).clamp(0px, root.width - self.width);
+            y: 29px;
+            text: "原厂 \{root.stock}";
+            color: T.dim;
+            font-size: 12px;
+        }
+    }
+    Rectangle {
+        x: root.at - self.width / 2;
+        y: mid - self.height / 2;
+        width: ta.has-hover || ta.pressed ? 18px : 16px;
+        height: self.width;
+        border-radius: self.width / 2;
+        background: #ffffff;
+        border-width: T.dark ? 0px : 1px;
+        border-color: T.field-line;
+        drop-shadow-blur: 4px;
+        drop-shadow-offset-y: 1px;
+        drop-shadow-color: #00000060;
+        animate width { duration: 120ms; }
+    }
+}
+
+// 数值框：打字时只要合法就生效；离开或回车时夹进范围；Esc 回到点进来之前的值
+export component NumberBox {
+    in property <string> label;
+    in property <float> value;
+    in property <float> lo;
+    in property <float> hi;
+    in property <float> step: 1;
+    in property <int> digits;
+    in property <string> unit;
+    in property <bool> plain;           // 不画边框，用在卡片里
+    in property <length> font-size: 14px;
+    in property <int> font-weight: 400;
+    in property <bool> enabled: true;
+    out property <bool> focused <=> input.has-focus;
+    out property <bool> hot: ta.has-hover || input.has-focus;
+    callback changed(value: float);
+    property <string> shown: digits == 0 ? "\{round(value)}" : value.to-fixed(digits);
+    property <float> before;
+    function settle() {
+        if (input.text != root.shown && input.text.is-float()) {
+            root.changed(root.neat(input.text.to-float()).clamp(lo, hi));
+        }
+        input.text = root.shown;
+    }
+    pure function neat(v: float) -> float {
+        return digits == 0 ? round(v) : round(v * 100) / 100;
+    }
+    function nudge(by: float) {
+        root.changed(root.neat(root.value + by).clamp(lo, hi));
+        input.text = root.shown;
+    }
+    min-width: 40px;
+    min-height: 34px;
+    max-height: 34px;
+    opacity: enabled ? 1 : 0.55;
+    accessible-role: spinbox;
+    accessible-label: label;
+    accessible-value: shown;
+    accessible-value-minimum: lo;
+    accessible-value-maximum: hi;
+    accessible-value-step: step;
+    accessible-enabled: enabled;
+    accessible-action-set-value(v) => {
+        if (root.enabled && v.is-float()) { root.changed(root.neat(v.to-float()).clamp(lo, hi)); }
+    }
+    accessible-action-increment => { if (root.enabled) { root.nudge(root.step); } }
+    accessible-action-decrement => { if (root.enabled) { root.nudge(-root.step); } }
+    changed value => {
+        if (!input.has-focus || !input.text.is-float() || root.neat(input.text.to-float()) != root.value) { input.text = root.shown; }
+    }
+    init => { input.text = root.shown; }
+    Rectangle {
+        border-radius: 7px;
+        background: root.plain ? (input.has-focus || ta.has-hover ? T.hover : transparent) : T.field;
+        border-width: input.has-focus ? 2px : root.plain ? 0px : 1px;
+        border-color: input.has-focus ? T.accent : ta.has-hover ? T.dim : T.field-line;
+    }
+    HorizontalLayout {
+        padding-left: 6px;
+        padding-right: root.unit == "" ? 6px : 10px;
+        spacing: root.unit == "秒" ? 4px : 1px;
+        input := TextInput {
+            accessible-role: none;
+            enabled: root.enabled;
+            horizontal-alignment: root.unit == "" ? TextHorizontalAlignment.center : TextHorizontalAlignment.right;
+            vertical-alignment: center;
+            font-family: T.digits;
+            font-size: root.font-size;
+            font-weight: root.font-weight;
+            color: T.text;
+            selection-background-color: T.accent;
+            selection-foreground-color: T.on-accent;
+            changed has-focus => {
+                if (self.has-focus) { root.before = root.value; self.select-all(); } else { root.settle(); }
+            }
+            edited => {
+                if (self.text.is-float()) {
+                    if (root.neat(self.text.to-float()) >= lo && root.neat(self.text.to-float()) <= hi) {
+                        root.changed(root.neat(self.text.to-float()));
+                    }
+                }
+            }
+            accepted => { root.settle(); self.select-all(); }
+            key-pressed(e) => {
+                if (e.text == Key.UpArrow) { root.nudge(root.step); return accept; }
+                if (e.text == Key.DownArrow) { root.nudge(-root.step); return accept; }
+                if (e.text == Key.Escape) {
+                    root.changed(root.before);
+                    self.text = root.shown;
+                    self.select-all();
+                    return accept;
+                }
+                return reject;
+            }
+        }
+        if root.unit != "": Text { text: root.unit; color: T.dim; font-size: 12px; vertical-alignment: center; }
+    }
+    // 第一次点击由它接住，松手后全选；直接给输入框的话，手一动就只选中一半
+    ta := TouchArea {
+        enabled: root.enabled && !input.has-focus;
+        mouse-cursor: MouseCursor.text;
+        clicked => { input.focus(); }
+    }
+}
+
+// top 是这一项在展开的列表里的位置，group 不为空时上面多一行组名
+export struct Choice { text: string, group: string, top: length }
+
+export component Select {
+    in property <string> label;
+    in property <[Choice]> items;
+    in property <int> current: -1;
+    in property <string> text: current >= 0 && current < items.length ? items[current].text : "";
+    in property <bool> enabled: true;
+    out property <bool> hovered: ta.has-hover || ta.focused;
+    callback picked(index: int);
+    property <int> cursor;
+    property <length> scroll;
+    property <length> full: items.length > 0 ? items[items.length - 1].top + 32px : 0px;
+    property <length> shown: min(full, 304px);
+    function open() {
+        root.cursor = max(root.current, 0);
+        scroll = -(root.items[root.cursor].top - (root.shown - 32px) / 2).clamp(0px, root.full - root.shown);
+        pop.show();
+    }
+    function go(to: int) {
+        root.cursor = to.clamp(0, root.items.length - 1);
+        scroll = scroll.clamp(-root.items[root.cursor].top, root.shown - 32px - root.items[root.cursor].top);
+    }
+    function pick(index: int) {
+        pop.close();
+        if (index != root.current) { root.picked(index); }
+    }
+    min-height: 34px;
+    max-height: 34px;
+    min-width: 80px;
+    opacity: enabled ? 1 : 0.5;
+    accessible-role: combobox;
+    accessible-label: label;
+    accessible-value: text;
+    accessible-enabled: enabled;
+    accessible-expandable: true;
+    accessible-expanded: pop.is-open;
+    accessible-action-expand => { if (root.enabled) { root.open(); } }
+    accessible-action-default => { if (root.enabled) { root.open(); } }
+    Rectangle {
+        border-radius: 7px;
+        background: T.field;
+        border-width: 1px;
+        border-color: ta.has-hover ? T.dim : T.field-line;
+        HorizontalLayout {
+            padding-left: 12px;
+            padding-right: 9px;
+            spacing: 6px;
+            Text { text: root.text; overflow: elide; vertical-alignment: center; color: T.text; horizontal-stretch: 1; }
+            VerticalLayout { alignment: center; Icon { size: 14px; source: @image-url("icon/down.svg"); colorize: T.dim; } }
+        }
+    }
+    ta := Press {
+        enabled: root.enabled;
+        act => { root.open(); }
+        key(e) => {
+            if (e.text == Key.DownArrow || e.text == Key.UpArrow) { root.open(); return accept; }
+            return reject;
+        }
+    }
+    pop := PopupWindow {
+        x: 0px;
+        y: T.view - root.absolute-position.y - root.height - 4px >= root.shown + 14px ? root.height + 4px : -root.shown - 14px;
+        width: root.width;
+        height: root.shown + 10px;
+        close-policy: PopupClosePolicy.close-on-click-outside;
+        forward-focus: keys;
+        keys := FocusScope {
+            accessible-role: AccessibleRole.list;
+            accessible-label: root.label;
+            accessible-delegate-focus: root.cursor;
+            key-pressed(e) => {
+                if (e.text == Key.DownArrow) { root.go(root.cursor + 1); return accept; }
+                if (e.text == Key.UpArrow) { root.go(root.cursor - 1); return accept; }
+                if (e.text == Key.PageDown) { root.go(root.cursor + 8); return accept; }
+                if (e.text == Key.PageUp) { root.go(root.cursor - 8); return accept; }
+                if (e.text == Key.Home) { root.go(0); return accept; }
+                if (e.text == Key.End) { root.go(root.items.length - 1); return accept; }
+                if (e.text == Key.Return || e.text == " ") { root.pick(root.cursor); return accept; }
+                if (e.text == Key.Escape || e.text == Key.Tab) { pop.close(); return accept; }
+                return reject;
+            }
+            Rectangle {
+                border-radius: 10px;
+                background: T.pop;
+                border-width: 1px;
+                border-color: T.field-line;
+                drop-shadow-blur: 18px;
+                drop-shadow-offset-y: 6px;
+                drop-shadow-color: T.shade;
+                clip: true;
+                list := Scroll {
+                    x: 5px;
+                    y: 5px;
+                    width: parent.width - 10px;
+                    height: parent.height - 10px;
+                    content-height: root.full;
+                    content-y <=> root.scroll;
+                    for item[i] in root.items: Rectangle {
+                        x: 0;
+                        y: item.top - (item.group == "" ? 0px : 26px);
+                        width: list.width;
+                        height: item.group == "" ? 32px : 58px;
+                        if item.group != "": Text {
+                            x: 10px;
+                            y: 6px;
+                            text: item.group;
+                            color: T.dim;
+                            font-size: 12px;
+                        }
+                        row := TouchArea {
+                            y: parent.height - 32px;
+                            height: 32px;
+                            mouse-cursor: MouseCursor.pointer;
+                            clicked => { root.pick(i); }
+                            changed has-hover => { if (self.has-hover) { root.cursor = i; } }
+                            accessible-role: list-item;
+                            accessible-label: item.text;
+                            accessible-item-index: i;
+                            accessible-item-selectable: true;
+                            accessible-item-selected: i == root.current;
+                            accessible-action-default => { root.pick(i); }
+                            Rectangle { border-radius: 6px; background: root.cursor == i ? T.hover : transparent; }
+                            Text {
+                                x: 10px;
+                                width: parent.width - 40px;
+                                height: 100%;
+                                text: item.text;
+                                overflow: elide;
+                                vertical-alignment: center;
+                                color: T.text;
+                            }
+                            if i == root.current: Icon { x: parent.width - 26px; size: 16px; source: @image-url("icon/check.svg"); colorize: T.accent; }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+export component Chip {
+    in property <string> text;
+    in property <bool> on;
+    in property <bool> enabled: true;
+    callback changed(on: bool);
+    min-height: 28px;
+    max-height: 28px;
+    min-width: 40px;
+    accessible-role: checkbox;
+    accessible-label: text;
+    accessible-checkable: true;
+    accessible-checked: on;
+    accessible-enabled: enabled;
+    accessible-action-default => { if (root.enabled) { root.changed(!root.on); } }
+    Rectangle {
+        border-radius: 7px;
+        background: root.on ? T.accent.with-alpha(0.15) : ta.has-hover ? T.hover : transparent;
+        border-width: 1px;
+        border-color: root.on ? T.accent : T.field-line;
+        Text { text: root.text; font-size: 12px; color: root.on ? T.text : T.dim; }
+    }
+    ta := Press { enabled: root.enabled; radius: 7px; act => { root.changed(!root.on); } }
+}
+
+export component Hint inherits Text {
+    color: T.dim;
+    font-size: 12px;
+    wrap: word-wrap;
+}
+
+// 设置项的名字，鼠标停上去显示解释
+component Title inherits Text {
+    in property <string> tip;
+    color: T.text;
+    accessible-description: tip;
+    if root.tip != "": Tooltip { text: @markdown("\{root.tip}"); }
+}
+
+// 改过还没应用时，标题旁边写出鼠标里现在的值，点一下就改回去
+export component Was {
+    in property <string> name;
+    in property <string> text;
+    callback clicked;
+    preferred-height: 20px;
+    max-width: row.preferred-width;
+    accessible-role: button;
+    accessible-label: "\{name}改回鼠标里的值";
+    accessible-description: text;
+    accessible-action-default => { root.clicked(); }
+    row := HorizontalLayout {
+        spacing: 5px;
+        VerticalLayout { alignment: center; Icon { size: 14px; source: @image-url("icon/undo.svg"); colorize: T.accent; } }
+        Text { text: root.text; color: ta.has-hover ? T.text : T.dim; font-size: 12px; overflow: elide; vertical-alignment: center; }
+    }
+    ta := Press { radius: 4px; act => { root.clicked(); } }
+    Tooltip { text: @markdown("改回\{root.text}"); }
+}
+
+export component Card inherits Rectangle {
+    in property <length> gap: 16px;
+    background: T.card;
+    border-radius: 10px;
+    border-width: 1px;
+    border-color: T.dark ? transparent : T.line;
+    vertical-stretch: 0;
+    TouchArea {
+        // 点卡片空白处时接走焦点，让数值框收尾
+        FocusScope { focus-on-tab-navigation: false; }
+    }
+    VerticalLayout {
+        padding: 18px;
+        padding-top: 16px;
+        spacing: root.gap;
+        alignment: start;
+        @children
+    }
+}
+
+// 卡片里的一组设置
+export component Group inherits VerticalLayout {
+    in property <string> title;
+    in property <string> tip;
+    in property <string> note;
+    in property <string> was;
+    callback revert;
+    spacing: 12px;
+    HorizontalLayout {
+        height: 20px;
+        spacing: 12px;
+        Title { text: root.title; tip: root.tip; font-weight: 700; vertical-alignment: center; }
+        if root.was != "": Was { name: root.title; text: root.was; clicked => { root.revert(); } }
+        Rectangle { horizontal-stretch: 1; }
+        if root.was == "" && root.note != "": Text { text: root.note; color: T.dim; font-size: 12px; vertical-alignment: center; }
+    }
+    @children
+}
+
+// 一行设置：名字在左，控件在右
+export component Line inherits HorizontalLayout {
+    in property <string> title;
+    in property <string> tip;
+    in property <string> hint;
+    in property <string> was;
+    in property <bool> strong;
+    in property <length> label-width;   // 不为 0 时名字这一列固定宽，几行的控件才能对齐
+    callback revert;
+    spacing: 16px;
+    min-height: 34px;
+    VerticalLayout {
+        alignment: start;
+        spacing: 2px;
+        horizontal-stretch: 1;
+        min-width: root.label-width;
+        max-width: root.label-width > 0px ? root.label-width : 10000px;
+        Title {
+            min-height: root.was == "" && root.hint == "" ? 34px : 0px;     // 和控件的第一行对齐，不受滑块下面的刻度影响
+            vertical-alignment: center;
+            text: root.title;
+            tip: root.tip;
+            font-weight: root.strong ? 700 : 400;
+        }
+        if root.was != "": Was { height: 16px; name: root.title; text: root.was; clicked => { root.revert(); } }
+        if root.was == "" && root.hint != "": Hint { text: root.hint; }
+    }
+    VerticalLayout {
+        alignment: center;
+        horizontal-stretch: root.label-width > 0px ? 1 : 0;
+        @children
+    }
+}
+
+export component Rule inherits Rectangle {
+    height: 1px;
+    background: T.line;
+}
+
+export component Notice inherits Rectangle {
+    in property <string> text;
+    background: T.warn-bg;
+    border-radius: 10px;
+    vertical-stretch: 0;
+    HorizontalLayout {
+        padding: 12px;
+        padding-left: 14px;
+        spacing: 10px;
+        VerticalLayout { alignment: center; Icon { source: @image-url("icon/warn.svg"); colorize: T.warn; } }
+        Text { text: root.text; color: T.text; wrap: word-wrap; vertical-alignment: center; horizontal-stretch: 1; }
+    }
+}
+
+export component Busy inherits Rectangle {
+    in property <length> size: 20px;
+    width: root.size;
+    height: root.size;
+    Path {
+        viewbox-width: 20;
+        viewbox-height: 20;
+        stroke: T.accent;
+        stroke-width: root.size / 9;
+        stroke-line-cap: round;
+        commands: "M10 2 A8 8 0 1 1 2 10";
+        transform-rotation: 360deg * mod(animation-tick(), 1s) / 1s;
+    }
+}

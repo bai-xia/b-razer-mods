@@ -1,0 +1,31 @@
+[workspace]
+members = ["firmware", "panel"]
+default-members = ["panel"]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license-file = "LICENSE"
+publish = false
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = true
+
+# 注入原厂镜像的载荷：体积和栈占用优先，不允许出现 panic 展开。
+[profile.payload]
+inherits = "release"
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = false
+debug = false
+overflow-checks = false
+
+# 调试构建里也要跑 SHA-256 和 deflate，依赖一律开优化。
+[profile.dev.package."*"]
+opt-level = 2
+debug = false

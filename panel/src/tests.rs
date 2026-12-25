@@ -1,0 +1,395 @@
+use crate::{mouse::*, sim::Sim};
+use vv4_firmware::{Slot, flag};
+
+/// 期望字节来自对两份独立客户端源码和原厂固件的比对，不是由被测代码算出来的。
+#[test]
+fn report_vectors() {
+    let v = |r: Report| (r[..13].to_vec(), r[89]);
+    assert_eq!(v(encode(0x1F, 0, 0x87, 4, &[])), (vec![0, 0, 0x1F, 0, 0, 0, 4, 0, 0x87, 0, 0, 0, 0], 0x83));
+    assert_eq!(v(encode(0xFF, 0, 0x93, 8, &[])), (vec![0, 0, 0xFF, 0, 0, 0, 8, 0, 0x93, 0, 0, 0, 0], 0x9B));
+    assert_eq!(encode(0x1F, 0, 0x40, 2, &[1, 1])[89], 0x42);
+    assert_eq!(encode(0x1F, 0x0B, 0x86, 4, &[1, 0x18, 0x41, 0x11])[89], 0xC0);
+    assert_eq!(encode(0x1F, 0x0B, 0x86, 6, &[3, 0, 0, 2, 2, 4])[89], 0x8C);
+    assert_eq!(encode(0x1F, 2, 0x0C, 10, &[1, 0x60, 0, 6, 1, 6])[89], 0x64);
+}
+
+#[test]
+fn stale_reply_is_rejected() {
+    let q = encode(0x1F, 0x0B, 0x86, 4, &[2, 24, 0x41, 0]);
+    let mut r = encode(0x1F, 0x0B, 0x86, 4, &[0xAA, 24, 0x40, 0x41]);
+    r[1] = 2;
+    assert!(!is_reply(&q, &r)); // 上一条读的是 0x40
+    r = encode(0x1F, 0x0B, 0x86, 4, &[0xAA, 24, 0x41, 0x11]);
+    r[1] = 2;
+    assert!(is_reply(&q, &r));
+    r[20] ^= 1;
+    assert!(!is_reply(&q, &r)); // 校验和不对
+    assert!(is_read(&q));
+    assert!(!is_read(&encode(0x1F, 0x0B, 0x86, 6, &[3])));
+    assert!(!is_read(&encode(0x1F, 0, 0x40, 2, &[1, 1])));
+}
+
+fn changed(old: &Settings) -> Settings {
+    let mut want = old.clone();
+    want.rate = Some(4000);
+    let dpi = want.dpi.as_mut().unwrap();
+    dpi.stages.pop();
+    dpi.stages[1] = Stage { x: 1234, y: 4321, extra: 800 };
+    dpi.active = 1;
+    want.lod = Some(Lod::Asymmetric { lift: 11, land: 3 });
+    want.sleep_s = Some(600);
+    want.low_battery = Some(20);
+    want.leds = want.leds.map(|_| [3, 2, 0]);
+    want.angle = Some(-6);
+    want.dynamic = Some(Dynamic { enabled: true, mode: 3, thresholds: [5, 0, 250, 15] });
+    want.curve = Some((0..250).map(|i| 0.5 + i as f32 / 100.0).collect());
+    want.buttons.as_mut().unwrap()[4] = [2, 2, 1, 6, 0, 0, 0];
+    want
+}
+
+#[test]
+fn apply_everything_and_read_back() {
+    for wired in [true, false] {
+        let mut sim = Sim::new(wired, true);
+        let mut m = Mouse(&mut sim);
+        let now = m.settings();
+        assert_eq!(now.leds.is_some(), !wired);
+        assert_eq!(now.curve, None); // 出厂读不到曲线
+        assert!([now.rate.is_some(), now.dpi.is_some(), now.lod.is_some(), now.sleep_s.is_some(), now.low_battery.is_some(),
+            now.angle.is_some(), now.dynamic.is_some(), now.buttons.is_some(), now.slot.is_some()].iter().all(|&b| b));
+        let mut want = changed(&now);
+        want.slot = Some(Slot { flags: 0x1D, deadzone: 0, land_b: 2, fps: 4, ..Slot::STOCK });
+        let done = m.apply(&now, &want).unwrap();
+        assert_eq!(done.len(), 10 + !wired as usize);
+        assert_eq!(m.settings(), want);
+        assert_eq!(classify(m.sensor_mode().unwrap()), Some((16000, false)));
+
+        // 没有差异就一个写命令都不发
+        sim.writes.clear();
+        assert_eq!(Mouse(&mut sim).apply(&want, &want), Ok(vec![]));
+        assert_eq!(sim.writes, []);
+    }
+}
+
+#[test]
+fn unknown_values_are_never_written() {
+    let mut sim = Sim::new(true, false);
+    let mut want = changed(&Mouse(&mut sim).settings());
+    want.slot = Some(Slot::STOCK);
+    want.curve = None;
+    let blind = Settings::default();
+    assert_eq!(Mouse(&mut sim).apply(&blind, &want), Ok(vec![]));
+    assert_eq!(sim.writes, []);
+}
+
+#[test]
+fn failure_stops_the_batch() {
+    let mut sim = Sim::new(true, true);
+    let now = Mouse(&mut sim).settings();
+    sim.fail = Some((4, 6));
+    let (done, e) = Mouse(&mut sim).apply(&now, &changed(&now)).unwrap_err();
+    assert_eq!((done, e), (vec!["回报率"], Error::Status(3)));
+    assert_eq!(sim.writes.last(), Some(&(4, 6, 1)));
+}
+
+#[test]
+fn out_of_range_values_are_refused_before_sending() {
+    let mut sim = Sim::new(false, true);
+    let now = Mouse(&mut sim).settings();
+    let bad: [fn(&mut Settings); 16] = [
+        |s| s.buttons.as_mut().unwrap()[3] = [0x0C, 1, 1, 0, 0, 0, 0], // HyperShift
+        |s| s.buttons.as_mut().unwrap()[3] = [6, 2, 3, 0, 0, 0, 0],    // 跳到第 0 档
+        |s| s.buttons.as_mut().unwrap()[3] = [1, 1, 17, 0, 0, 0, 0],
+        |s| s.rate = Some(3000),
+        |s| s.dpi.as_mut().unwrap().stages[0].x = 99,
+        |s| s.dpi.as_mut().unwrap().stages.clear(),
+        |s| s.dpi.as_mut().unwrap().active = 5,
+        |s| s.lod = Some(Lod::Asymmetric { lift: 5, land: 5 }),
+        |s| s.sleep_s = Some(14),
+        |s| s.low_battery = Some(4),
+        |s| s.leds = Some([5, 0, 0]),
+        |s| s.angle = Some(45),
+        |s| s.dynamic = Some(Dynamic { enabled: true, mode: 4, thresholds: [0; 4] }),
+        |s| s.curve = Some(vec![1.0; 249]),
+        |s| s.curve = Some(vec![f32::NAN; 250]),
+        |s| s.buttons.as_mut().unwrap()[0] = [0; 7], // 没有左键了
+    ];
+    for (i, f) in bad.iter().enumerate() {
+        let mut want = now.clone();
+        f(&mut want);
+        sim.writes.clear();
+        assert!(matches!(Mouse(&mut sim).apply(&now, &want), Err((_, Error::Invalid(_)))), "用例 {i}");
+        assert_eq!(sim.writes, [], "用例 {i}");
+    }
+    // 固件自己也会拒绝非法的槽
+    let want = Settings { slot: Some(Slot { deadzone: 0x40, ..Slot::STOCK }), ..now.clone() };
+    assert_eq!(Mouse(&mut sim).apply(&now, &want).unwrap_err().1, Error::Status(3));
+    assert_eq!(sim.hook, Some(Slot::EMPTY));
+}
+
+/// 改动态灵敏度会清空固件里的曲线，没改过的曲线要跟着重写
+#[test]
+fn curve_survives_a_dynamic_change() {
+    let mut sim = Sim::new(true, false);
+    let mut m = Mouse(&mut sim);
+    let mut want = m.settings();
+    want.curve = Some(curve_from([0.5, 1.0, 1.5, 2.0, 2.5]));
+    let now = m.settings();
+    m.apply(&now, &want).unwrap();
+    let now = m.settings();
+    let mut want = now.clone();
+    want.dynamic.as_mut().unwrap().thresholds[0] ^= 1;
+    m.apply(&now, &want).unwrap();
+    assert!(now.curve.is_some() && m.settings() == want);
+}
+
+#[test]
+fn left_click_moves_without_a_gap() {
+    let mut sim = Sim::new(true, false);
+    let now = Mouse(&mut sim).settings();
+    let mut want = now.clone();
+    let b = want.buttons.as_mut().unwrap();
+    (b[0], b[1]) = (b[1], b[0]);
+    Mouse(&mut sim).apply(&now, &want).unwrap();
+    assert_eq!(Mouse(&mut sim).settings().buttons, want.buttons);
+    // 第一条写的是右键 -> 左键
+    let mut sim = Sim::new(true, false);
+    sim.fail = Some((2, 0x0C));
+    assert!(Mouse(&mut sim).apply(&now, &want).is_err());
+    assert_eq!(Mouse(&mut sim).settings().buttons, now.buttons);
+}
+
+#[test]
+fn stock_firmware_has_no_slot() {
+    let mut sim = Sim::new(true, false);
+    let mut m = Mouse(&mut sim);
+    assert_eq!(m.settings().slot, None);
+    assert_eq!(m.clear_slot(), Err(Error::Status(3)));
+}
+
+#[test]
+fn clear_slot_rescues() {
+    let mut sim = Sim::new(true, true);
+    let mut m = Mouse(&mut sim);
+    let now = m.settings();
+    let want = Settings { slot: Some(Slot { flags: 0x18, ..Slot::STOCK }), ..now.clone() };
+    m.apply(&now, &want).unwrap();
+    m.clear_slot().unwrap();
+    assert_eq!(m.settings().slot, Some(Slot::EMPTY));
+}
+
+#[test]
+fn simulated_restart_matches_expectation() {
+    for (hz, code) in RATES {
+        for (wired, fps, off) in (0..16).map(|i| (i & 1 != 0, [0, 2, 3, 4][i >> 2], i & 2 != 0)) {
+            let flags = if off { flag::SYNC_OFF } else { 0 } | if fps == 4 { flag::SCAN_16K } else { 0 };
+            let slot = Slot { flags, fps, ..Slot::STOCK };
+            let mut sim = Sim::new(wired, true);
+            (sim.rate, sim.hook) = (code, Some(slot));
+            sim.restart();
+            assert_eq!(classify(Mouse(&mut sim).sensor_mode().unwrap()), Some(expected_mode(hz, wired, slot)), "{hz} {wired} {slot:?}");
+        }
+    }
+}
+
+#[test]
+fn sensor_mode_table() {
+    for (regs, want) in [
+        ([0x41, 0x10, 0x80, 0x64, 2], Some((16000, true))), ([0x00, 0x10, 0, 0x64, 1], Some((16000, false))),
+        ([0x41, 0x11, 0x80, 0x64, 2], Some((8000, true))), ([0x00, 0x11, 0, 0x64, 1], Some((8000, false))),
+        ([0x41, 0x12, 0, 0x32, 2], Some((4000, true))), ([0x00, 0x12, 0, 0x32, 1], Some((4000, false))),
+        ([0x41, 0x13, 0, 0x19, 2], Some((2000, true))), ([0x00, 0x13, 0, 0x19, 1], Some((2000, false))),
+        ([0x41, 0x14, 0, 0x19, 2], Some((1000, true))), ([0x00, 0x14, 0, 0x19, 1], Some((1000, false))),
+        ([0x41, 0x14, 0, 0x0D, 2], Some((1000, true))),
+        ([0x41, 0x11, 0, 0x64, 2], None), ([0x00, 0x11, 0x80, 0x64, 1], None), ([0x41, 0x11, 0x80, 0x32, 2], None), ([0; 5], None),
+    ] {
+        assert_eq!(classify(regs), want, "{regs:02x?}");
+    }
+    let slot = |flags, fps| Slot { flags, fps, ..Slot::STOCK };
+    for (rate, wired, s, want) in [
+        (8000, false, Slot::EMPTY, (8000, true)),
+        (1000, false, Slot::EMPTY, (1000, true)),
+        (1000, true, Slot::EMPTY, (8000, true)),
+        (4000, false, slot(flag::SCAN_16K, 4), (16000, true)),
+        (4000, false, slot(flag::SCAN_16K | flag::SYNC_OFF, 4), (16000, false)),
+        (2000, false, slot(flag::SYNC_OFF, 2), (4000, false)),
+        (8000, false, slot(0, 2), (8000, true)),
+        (1000, false, slot(flag::SYNC_OFF, 3), (8000, false)),
+    ] {
+        assert_eq!(expected_mode(rate, wired, s), want, "{rate} {wired} {s:?}");
+    }
+}
+
+#[test]
+fn profile_round_trip() {
+    let mut sim = Sim::new(false, true);
+    let mut s = changed(&Mouse(&mut sim).settings());
+    s.slot = Some(Slot { flags: 0x1D, ..Slot::STOCK });
+    let text = serde_json::to_string(&s).unwrap();
+    assert_eq!(serde_json::from_str::<Settings>(&text).unwrap(), s);
+    // 标记无效的槽等于关闭
+    assert_eq!(serde_json::from_str::<Settings>(r#"{"slot":[1,0]}"#).unwrap().slot, Some(Slot::EMPTY));
+    assert_eq!(serde_json::from_str::<Settings>(r#"{"rate":1000}"#).unwrap(), Settings { rate: Some(1000), ..Default::default() });
+}
+
+/// 把协议层接到 tools/emu.py：应答来自打过补丁的真实固件镜像，而不是 sim.rs 里我们自己的理解。
+struct Emu {
+    wired: bool,
+    child: std::process::Child,
+    out: std::io::BufReader<std::process::ChildStdout>,
+}
+impl Emu {
+    fn new(image: &std::path::Path, wired: bool) -> Self {
+        use std::process::*;
+        let python = std::env::var("VV4_PYTHON").expect("设置 VV4_PYTHON 为装了 unicorn 的 python");
+        let mut child = Command::new(python)
+            .args(["-I", concat!(env!("CARGO_MANIFEST_DIR"), "/../tools/emu.py")])
+            .arg(image)
+            .args(["--serve", if wired { "wired" } else { "wireless" }])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let out = std::io::BufReader::new(child.stdout.take().unwrap());
+        Emu { wired, child, out }
+    }
+    fn line(&mut self, text: &str) -> String {
+        use std::io::{BufRead, Write};
+        writeln!(self.child.stdin.as_mut().unwrap(), "{text}").unwrap();
+        let mut s = String::new();
+        self.out.read_line(&mut s).unwrap();
+        s.trim().to_owned()
+    }
+}
+impl Drop for Emu {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+impl Link for Emu {
+    fn wired(&self) -> bool {
+        self.wired
+    }
+    fn exchange(&mut self, req: &Report) -> Result<Args> {
+        if req[2] == 0xFF {
+            return Err(Error::Asleep); // 接收器是另一颗芯片，这里没有模拟
+        }
+        let hex: String = req.iter().map(|b| format!("{b:02x}")).collect();
+        let reply = self.line(&hex);
+        assert!(!reply.starts_with("error"), "{:02x?} -> {reply}", &req[..16]);
+        let r: Vec<u8> = (0..REPORT).map(|i| u8::from_str_radix(&reply[2 * i..2 * i + 2], 16).unwrap()).collect();
+        let r: Report = r.try_into().unwrap();
+        assert!(is_reply(req, &r), "应答不匹配 {:02x?} -> {:02x?}", &req[..16], &r[..16]);
+        if r[1] == 2 { Ok(r[9..89].try_into().unwrap()) } else { Err(Error::Status(r[1])) }
+    }
+}
+
+fn image(name: &str, patched: bool) -> std::path::PathBuf {
+    let updater = std::fs::read(std::env::var("VV4_UPDATER").expect("设置 VV4_UPDATER")).unwrap();
+    let mut img = crate::patch::extract_image(&updater).unwrap();
+    if patched {
+        img = crate::patch::patch_image(&img).unwrap();
+    }
+    let path = std::env::temp_dir().join(format!("vv4-test-{}-{name}.bin", std::process::id()));
+    std::fs::write(&path, img).unwrap();
+    path
+}
+
+fn end_to_end(name: &str, wired: bool, patched: bool) {
+    let path = image(name, patched);
+    let mut emu = Emu::new(&path, wired);
+    let mut m = Mouse(&mut emu);
+    let version = m.info().unwrap().version;
+    assert_eq!(version, if patched { vv4_firmware::VERSION } else { [1, 4, 1] });
+    let now = m.settings();
+    assert_eq!(now.slot, patched.then_some(Slot::EMPTY));
+    assert_eq!(now.rate, Some(1000));
+    assert_eq!(now.dpi.as_ref().unwrap().stages.len(), 5);
+    let mut want = changed(&Settings { leds: Some([0; 3]), ..now.clone() });
+    want.leds = None;
+    if patched {
+        want.slot = Some(Slot { flags: 0x1D, deadzone: 0, land_b: 2, fps: 4, ..Slot::STOCK });
+    }
+    m.apply(&now, &want).unwrap();
+    let got = m.settings();
+    assert_eq!(got, want);
+    if patched {
+        assert_eq!(classify(m.sensor_mode().unwrap()), Some((16000, false)));
+    }
+    // 按键把当前档位跳到档位数之外：仍要读得出来，重选一档就能修好
+    if patched && !wired {
+        assert_eq!(emu.line("stage 5"), "ok");
+        m = Mouse(&mut emu);
+        let now = m.settings();
+        let dpi = now.dpi.clone().unwrap();
+        assert_eq!((dpi.active, dpi.stages.len()), (4, 4));
+        m.apply(&now, &Settings { dpi: Some(Dpi { active: 3, ..dpi }), ..now.clone() }).unwrap();
+    }
+    // 每个回报率、每种高度模式来回切
+    for (hz, _) in RATES {
+        let now = m.settings();
+        m.apply(&now, &Settings { rate: Some(hz), ..now.clone() }).unwrap_or_else(|e| panic!("{hz}: {e:?}"));
+    }
+    for lod in [Lod::Symmetric(0), Lod::Symmetric(2), Lod::Asymmetric { lift: 26, land: 25 }, Lod::Asymmetric { lift: 2, land: 1 }, Lod::Symmetric(1)] {
+        let now = m.settings();
+        m.apply(&now, &Settings { lod: Some(lod), ..now.clone() }).unwrap_or_else(|e| panic!("{lod:?}: {e:?}"));
+    }
+    // 不在自定义曲线模式时也能写曲线，且模式不变
+    let now = m.settings();
+    let want = Settings {
+        dynamic: Some(Dynamic { mode: 1, ..now.dynamic.unwrap() }),
+        curve: Some(curve_from([0.5, 1.0, 1.5, 2.0, 2.5])),
+        ..now.clone()
+    };
+    m.apply(&now, &want).unwrap();
+    let after = m.settings();
+    assert_eq!(after, want);
+    // 正常关机再开机后，除曲线外都还在
+    let before = m.settings();
+    assert_eq!(emu.line("reboot"), "ok");
+    let after = Mouse(&mut emu).settings();
+    assert_eq!(after, Settings { curve: after.curve.clone(), ..before });
+    drop(emu);
+    std::fs::remove_file(path).unwrap();
+}
+#[test]
+#[ignore = "需要 VV4_UPDATER 和 VV4_PYTHON"]
+fn emulated_custom_wired() {
+    end_to_end("cw", true, true);
+}
+#[test]
+#[ignore = "需要 VV4_UPDATER 和 VV4_PYTHON"]
+fn emulated_custom_wireless() {
+    end_to_end("cl", false, true);
+}
+#[test]
+#[ignore = "需要 VV4_UPDATER 和 VV4_PYTHON"]
+fn emulated_stock_wired() {
+    end_to_end("sw", true, false);
+}
+#[test]
+#[ignore = "需要 VV4_UPDATER 和 VV4_PYTHON"]
+fn emulated_stock_wireless() {
+    end_to_end("sl", false, false);
+}
+
+#[test]
+fn draft_follows_device_and_imports() {
+    let old = Mouse(&mut Sim::new(false, true)).settings();
+    let mut draft = old.clone();
+    draft.sleep_s = Some(900);
+    let new = Settings { rate: Some(500), sleep_s: Some(60), leds: None, ..old.clone() };
+    draft.follow(&old, &new);
+    assert_eq!((draft.rate, draft.sleep_s, draft.leds), (Some(500), Some(900), None));
+    assert_eq!(draft.changes(&new).len(), 1);
+
+    let file = Settings { angle: Some(3), leds: Some([0; 3]), curve: Some(vec![1.0; 250]), ..Default::default() };
+    draft.import(&file);
+    assert_eq!((draft.angle, draft.leds, draft.curve.is_some(), draft.rate), (Some(3), None, true, Some(500)));
+
+    assert_eq!([0, 2, 20, 32].map(landing_regs), [(0, 0), (2, 2), (16, 20), (2, 32)]);
+
+    let nodes = [0.25, 3.0, 1.05, 0.8, 2.95];
+    assert_eq!(curve_nodes(&curve_from(nodes)), nodes);
+}

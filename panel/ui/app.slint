@@ -1,0 +1,1280 @@
+// 主窗口和五个页面。界面只显示 S 里的内容，改动都通过 S.set 和 S.act 交给 Rust。
+import { T, Scroll, Icon, Press, Button, Kind, Tool, Switch, Segments, Slide, NumberBox, Choice, Select, Chip, Hint, Was, Card, Group, Line, Rule, Notice, Busy } from "kit.slint";
+
+export enum Item {
+    rate, stage, dpi-x, dpi-y, split, lod, lift, land, angle, sleep, battery, led,
+    slot, feel, deadzone, landing, rest, downshift, snap, scan, sync,
+    dynamic, mode, threshold, node, action, modifier, usage
+}
+export enum Act {
+    refresh, apply, discard, import, export, dismiss, reapply, rescue, add-stage, remove-stage,
+    new-curve, use-curve, reset-key, reset-keys, download, browse, flash-stock, flash-custom, confirm, cancel,
+    demo-custom, demo-stock, demo-off
+}
+// 传感器页右边的对照表
+export struct Compare { name: string, stock: string, now: string }
+export struct Speed { x: int, y: int }
+export struct KeyInfo {
+    name: string, action: int, text: string, stock: bool, stock-text: string, was: string, note: string,
+    keyboard: bool, ctrl: bool, shift: bool, alt: bool, win: bool, usage: int
+}
+
+export global S {
+    in-out property <int> page;         // 0 传感器 1 固件 2 性能 3 动态灵敏度 4 按键
+    in property <string> model;
+    in property <bool> demo;
+    in property <string> trouble;       // 没连上的原因，空表示连着
+    in property <bool> loaded;          // 读到过设置
+    in property <bool> wired;
+    in property <int> charge: -1;
+    in property <bool> charging;
+    in property <string> firmware;
+    in property <bool> custom;          // 打了固件补丁
+    in property <string> receiver;
+    in property <string> busy;
+    in property <bool> brief;           // 正在做的事很快就完，控件不用变灰
+    in property <string> message;
+    in property <bool> failed;
+    in property <int> pending;
+    in property <string> pending-text;
+    in property <[bool]> edited;        // 每页有没有没应用的更改
+    in property <[string]> dialog;      // 确认框的标题和正文，空表示没有打开
+    out property <bool> ready: (busy == "" || brief) && dialog.length == 0;
+    out property <bool> idle: busy == "" && dialog.length == 0;     // 能开始做下一件事
+
+    in property <string> rate-was;
+    in property <int> rate: -1;
+    in property <bool> has-dpi;
+    in property <string> dpi-was;
+    in property <[Speed]> stages;
+    in property <int> stage: -1;
+    in property <bool> split;
+    in property <bool> has-lod;
+    in property <string> lod-was;
+    in property <int> lod: -1;
+    in property <int> lift;
+    in property <int> land;
+    in property <int> land-top;
+    in property <bool> lod-saved;
+    in property <bool> has-angle;
+    in property <string> angle-was;
+    in property <int> angle;
+    in property <bool> has-sleep;
+    in property <string> sleep-was;
+    in property <string> sleep-hint;
+    in property <int> sleep;
+    in property <bool> has-battery;
+    in property <string> battery-was;
+    in property <int> battery;
+    in property <bool> has-leds;
+    in property <string> leds-was;
+    in property <[int]> leds;
+
+    in property <bool> has-slot;
+    in property <bool> slot;
+    in property <string> feel-was;
+    in property <string> habit-was;
+    in property <string> scan-was;
+    in property <int> feel: -1;
+    in property <int> deadzone;
+    in property <int> landing;
+    in property <bool> rest;
+    in property <bool> downshift;
+    in property <bool> snap;
+    in property <int> scan: -1;
+    in property <string> scan-other;
+    in property <bool> sync;
+    in property <[Compare]> compare;
+    in property <string> hz;
+    in property <string> hz-title;
+    in property <string> hz-note;
+    in property <string> sensor-notice;
+
+    in property <bool> has-dynamic;
+    in property <string> dynamic-was;
+    in property <bool> dynamic;
+    in property <int> mode: -1;
+    in property <int> threshold;
+    in property <bool> has-curve;
+    in property <string> curve-was;
+    in property <[float]> nodes;
+    in property <[string]> node-notes;
+    in property <string> curve-line;    // 坐标系：横 0 到 249，纵 0（3 倍）到 3（0 倍）
+    in property <string> saved-line;
+
+    in property <[KeyInfo]> keys;
+    in property <bool> no-left;
+    in property <bool> all-stock;
+    in property <[Choice]> actions;
+    in property <[Choice]> usages;
+    in property <[Choice]> led-choices;
+
+    in property <bool> updater;
+
+    callback set(item: Item, index: int, value: float);
+    callback act(act: Act, index: int);
+    callback revert(item: Item);        // 把这一项改回鼠标里的值
+    callback poll();
+    callback paint(bar: color, text: color, line: color);   // 系统标题栏的颜色
+}
+
+component Nav {
+    in property <string> text;
+    in property <image> icon;
+    in property <int> page;
+    property <bool> on: S.page == page;
+    height: 36px;
+    accessible-role: tab;
+    accessible-label: text;
+    accessible-item-selectable: true;
+    accessible-item-selected: on;
+    accessible-action-default => { if (S.dialog.length == 0) { S.page = page; } }
+    Rectangle {
+        border-radius: 7px;
+        background: on || ta.has-hover ? T.hover : transparent;
+        animate background { duration: 120ms; }
+    }
+    if on: Rectangle { x: 0; width: 3px; height: 16px; border-radius: 1.5px; background: T.accent; }
+    HorizontalLayout {
+        padding-left: 12px;
+        padding-right: 12px;
+        spacing: 11px;
+        VerticalLayout { alignment: center; Icon { source: root.icon; colorize: on ? T.text : T.dim; } }
+        Text { text: root.text; vertical-alignment: center; horizontal-stretch: 1; color: on || ta.has-hover ? T.text : T.dim; }
+        if S.edited[page]: VerticalLayout {
+            alignment: center;
+            Rectangle { width: 6px; height: 6px; border-radius: 3px; background: T.accent; }
+        }
+    }
+    ta := Press { enabled: S.dialog.length == 0; radius: 7px; act => { S.page = page; } }
+}
+
+component Side {
+    in property <string> text;
+    in property <image> icon;
+    in property <bool> enabled;
+    callback clicked;
+    height: 34px;
+    opacity: enabled ? 1 : 0.42;
+    accessible-role: button;
+    accessible-label: text;
+    accessible-enabled: enabled;
+    accessible-action-default => { if (root.enabled) { root.clicked(); } }
+    Rectangle { border-radius: 8px; background: ta.has-hover ? T.hover : transparent; }
+    HorizontalLayout {
+        padding-left: 12px;
+        spacing: 11px;
+        VerticalLayout { alignment: center; Icon { source: root.icon; colorize: T.dim; } }
+        Text { text: root.text; vertical-alignment: center; horizontal-stretch: 1; color: ta.has-hover ? T.text : T.dim; }
+    }
+    ta := Press { enabled: root.enabled; act => { root.clicked(); } }
+}
+
+// 产品图。图片四周留了 12 毫米给阴影，k 是每毫米多少像素
+component Shot inherits Image {
+    in property <length> k;
+    image-fit: fill;
+    width: 89 * k;
+    height: 151.1 * k;
+}
+component TopShot inherits Shot { source: T.dark ? @image-url("img/top-white.png") : @image-url("img/top-black.png"); }
+component UnderShot inherits Shot { source: T.dark ? @image-url("img/under-white.png") : @image-url("img/under-black.png"); }
+
+
+component Battery inherits Rectangle {
+    width: 25px;
+    height: 12px;
+    Rectangle { x: 0; width: 22px; border-radius: 3.5px; border-width: 1.2px; border-color: T.dim; }
+    Rectangle { x: 2.5px; width: 17px * S.charge / 100; height: 7px; border-radius: 1.5px; background: S.charging ? T.accent : S.charge <= 20 ? T.warn : T.text; }
+    Rectangle { x: 23px; width: 2px; height: 4px; border-radius: 1px; background: T.dim; }
+}
+
+component Rail inherits Rectangle {
+    background: T.rail;
+    Rectangle { x: parent.width - 1px; width: 1px; background: T.line; }
+    VerticalLayout {
+        padding: 14px;
+        padding-top: 10px;
+        HorizontalLayout {
+            height: 88px;
+            spacing: 8px;
+            TopShot { k: 0.58px; opacity: S.trouble == "" ? 1 : 0.35; }
+            VerticalLayout {
+                alignment: center;
+                spacing: 4px;
+                Text { text: S.model; font-size: 16px; font-weight: 700; color: T.text; }
+                HorizontalLayout {
+                    alignment: start;
+                    spacing: 6px;
+                    accessible-role: text;
+                    accessible-label: S.trouble != "" ? "未连接" : "\{S.wired ? "有线" : "无线"}\{S.charge < 0 ? "" : "，电量 \{S.charge}%"}\{S.charging ? "，充电中" : ""}";
+                    VerticalLayout {
+                        alignment: center;
+                        Rectangle { width: 7px; height: 7px; border-radius: 3.5px; background: S.trouble == "" ? T.accent : T.dim; }
+                    }
+                    Text { text: S.trouble != "" ? "未连接" : S.wired ? "有线" : "无线"; color: T.dim; font-size: 12px; vertical-alignment: center; }
+                    if S.trouble == "" && S.charge >= 0: VerticalLayout { alignment: center; padding-left: 3px; Battery { } }
+                    if S.trouble == "" && S.charge >= 0: Text { text: "\{S.charge}%"; color: T.dim; font-size: 12px; vertical-alignment: center; }
+                }
+                if S.trouble == "": Text { text: S.firmware; color: T.dim; font-size: 12px; }
+            }
+        }
+        VerticalLayout {
+            padding-top: 10px;
+            spacing: 2px;
+            accessible-role: tab-list;
+            Nav { page: 0; text: "传感器"; icon: @image-url("icon/sensor.svg"); }
+            Nav { page: 1; text: "固件"; icon: @image-url("icon/chip.svg"); }
+            Rectangle { height: 17px; Rectangle { height: 1px; background: T.line; } }
+            Nav { page: 2; text: "性能"; icon: @image-url("icon/perf.svg"); }
+            Nav { page: 3; text: "动态灵敏度"; icon: @image-url("icon/curve.svg"); }
+            Nav { page: 4; text: "按键"; icon: @image-url("icon/keys.svg"); }
+        }
+        Rectangle { vertical-stretch: 1; }
+        if S.demo: Rectangle {
+            border-radius: 8px;
+            background: T.hover;
+            vertical-stretch: 0;
+            max-height: self.preferred-height;
+            VerticalLayout {
+                padding: 10px;
+                spacing: 8px;
+                alignment: start;
+                Text { text: "演示中"; color: T.text; font-size: 12px; horizontal-alignment: center; }
+                Segments {
+                    label: "模拟哪种固件";
+                    items: ["补丁", "原厂"];
+                    current: !S.loaded ? -1 : S.has-slot ? 0 : 1;
+                    enabled: S.idle;
+                    picked(i) => { S.act(i == 0 ? Act.demo-custom : Act.demo-stock, 0); }
+                }
+                Button { text: "退出演示"; kind: quiet; enabled: S.idle; clicked => { S.act(Act.demo-off, 0); } }
+            }
+        }
+        VerticalLayout {
+            padding-top: 8px;
+            Side { text: "重新读取"; icon: @image-url("icon/refresh.svg"); enabled: S.ready; clicked => { S.act(Act.refresh, 0); } }
+            Side { text: "导入"; icon: @image-url("icon/import.svg"); enabled: S.ready && S.loaded; clicked => { S.act(Act.import, 0); } }
+            Side { text: "导出"; icon: @image-url("icon/export.svg"); enabled: S.ready && S.loaded; clicked => { S.act(Act.export, 0); } }
+        }
+    }
+}
+
+// 滑块加数值框
+component Dial inherits HorizontalLayout {
+    in property <string> label;
+    in property <float> value;
+    in property <float> lo;
+    in property <float> hi;
+    in property <float> low: lo;        // 数值框的下限可以比滑块高
+    in property <float> limit: hi;
+    in property <float> from: lo;
+    in property <float> stock: -10000;
+    in property <string> unit;
+    callback changed(value: float);
+    spacing: 12px;
+    Slide { label: root.label; lo: root.lo; hi: root.hi; limit: root.limit; from: root.from; stock: root.stock; value: root.value; enabled: S.ready; changed(v) => { root.changed(v); } }
+    VerticalLayout {
+        alignment: start;
+        NumberBox { width: 68px; label: root.label; lo: root.low; hi: root.limit; unit: root.unit; value: root.value; enabled: S.ready; changed(v) => { root.changed(v); } }
+    }
+}
+
+component Performance inherits Scroll {
+    content-height: all.preferred-height;
+    edge: true;
+    all := HorizontalLayout {
+        x: T.gutter(root.width);
+        width: root.width - 2 * self.x;
+        padding-bottom: 20px;
+        spacing: 14px;
+        Card {
+            horizontal-stretch: 1;
+            gap: 20px;
+            Group {
+                title: "DPI";
+                was: S.dpi-was;
+                note: S.has-dpi ? "" : "未读到";
+                revert => { S.revert(Item.stage); }
+                if S.has-dpi: HorizontalLayout {
+                    spacing: 8px;
+                    for s[i] in S.stages: Rectangle {
+                        property <bool> on: i == S.stage;
+                        height: S.split ? 96px : 68px;
+                        horizontal-stretch: 1;
+                        min-width: 50px;
+                        preferred-width: 50px;
+                        border-radius: 8px;
+                        border-width: on ? 1.5px : 0px;
+                        border-color: T.accent;
+                        background: on ? T.field : pick.has-hover ? T.field : T.hover;
+                        accessible-role: radio-button;
+                        accessible-label: "第 \{i + 1} 档";
+                        accessible-checkable: true;
+                        accessible-checked: on;
+                        accessible-enabled: S.ready;
+                        accessible-action-default => { S.set(Item.stage, i, 0); }
+                        animate background { duration: 120ms; }
+                        pick := Press { enabled: S.ready; radius: 8px; act => { S.set(Item.stage, i, 0); } }
+                        Text { x: 10px; y: 8px; text: "\{i + 1} 档"; font-size: 12px; color: T.dim; }
+                        if S.stages.length > 1: Tool {
+                            x: parent.width - 29px;
+                            y: 3px;
+                            text: "删除第 \{i + 1} 档";
+                            icon: @image-url("icon/close.svg");
+                            enabled: S.ready;
+                            opacity: pick.has-hover || box.hot || self.hot ? 1 : 0;
+                            clicked => { S.act(Act.remove-stage, i); }
+                        }
+                        box := NumberBox {
+                            x: 5px;
+                            y: 28px;
+                            width: parent.width - 10px;
+                            plain: true;
+                            label: "第 \{i + 1} 档 DPI\{S.split ? "，X" : ""}";
+                            value: s.x;
+                            lo: 100;
+                            hi: 50000;
+                            step: 50;
+                            font-size: S.split ? 16px : 18px;
+                            font-weight: 700;
+                            enabled: S.ready;
+                            changed(v) => { S.set(Item.dpi-x, i, v); }
+                        }
+                        if S.split: NumberBox {
+                            x: 5px;
+                            y: 58px;
+                            width: parent.width - 10px;
+                            plain: true;
+                            label: "第 \{i + 1} 档 DPI，Y";
+                            value: s.y;
+                            lo: 100;
+                            hi: 50000;
+                            step: 50;
+                            font-size: 16px;
+                            font-weight: 700;
+                            enabled: S.ready;
+                            changed(v) => { S.set(Item.dpi-y, i, v); }
+                        }
+                    }
+                    if S.stages.length < 5: Rectangle {
+                        horizontal-stretch: 1;
+                        min-width: 50px;
+                        preferred-width: 50px;
+                        border-radius: 8px;
+                        background: add.has-hover ? T.field : T.hover;
+                        accessible-role: button;
+                        accessible-label: "添加一档";
+                        accessible-action-default => { S.act(Act.add-stage, 0); }
+                        Icon { source: @image-url("icon/plus.svg"); colorize: add.has-hover ? T.text : T.dim; }
+                        add := Press { enabled: S.ready; radius: 8px; act => { S.act(Act.add-stage, 0); } }
+                    }
+                }
+                if S.has-dpi && S.stage >= 0: VerticalLayout {
+                    for axis in S.split ? 2 : 1: HorizontalLayout {
+                        spacing: 8px;
+                        if S.split: Text { text: axis == 0 ? "X" : "Y"; color: T.dim; width: 12px; vertical-alignment: center; }
+                        Slide {
+                            label: "当前档位的 DPI\{S.split ? (axis == 0 ? "，X" : "，Y") : ""}";
+                            log: true;
+                            lo: 100;
+                            hi: 50000;
+                            step: 50;
+                            value: axis == 0 ? S.stages[S.stage].x : S.stages[S.stage].y;
+                            enabled: S.ready;
+                            changed(v) => { S.set(axis == 0 ? Item.dpi-x : Item.dpi-y, S.stage, v); }
+                        }
+                    }
+                    Rectangle {
+                        height: 16px;
+                        for v in [100, 400, 1600, 6400, 25600]: Text {
+                            x: max(0px, (S.split ? 20px : 0px) + 8px + (parent.width - 16px - (S.split ? 20px : 0px)) * ln(v / 100) / ln(500) - self.width / 2);
+                            text: v;
+                            font-size: 12px;
+                            font-family: T.digits;
+                            color: T.dim;
+                        }
+                    }
+                }
+                if S.has-dpi: Line {
+                    title: "X、Y 分别设置";
+                    Switch { label: "X、Y 分别设置"; on: S.split; enabled: S.ready; changed(v) => { S.set(Item.split, 0, v ? 1 : 0); } }
+                }
+            }
+            Rule { }
+            Group {
+                title: "回报率（Hz）";
+                was: S.rate-was;
+                note: S.rate < 0 ? "未读到" : S.trouble != "" ? "" : S.wired ? "仅对有线生效" : "仅对无线生效";
+                revert => { S.revert(Item.rate); }
+                if S.rate >= 0: Segments {
+                    label: "回报率";
+                    items: ["125", "250", "500", "1000", "2000", "4000", "8000"];
+                    digits: true;
+                    current: S.rate;
+                    enabled: S.ready;
+                    picked(i) => { S.set(Item.rate, i, 0); }
+                }
+            }
+            Rule { }
+            Group {
+                title: "抬起高度";
+                tip: "离开桌面多高后停止追踪";
+                was: S.lod-was;
+                note: S.has-lod ? "" : "未读到";
+                revert => { S.revert(Item.lod); }
+                if S.has-lod: Segments {
+                    label: "抬起高度";
+                    items: ["低", "中", "高", "分别设置"];
+                    current: S.lod;
+                    enabled: S.ready;
+                    picked(i) => { S.set(Item.lod, i, 0); }
+                }
+                if S.lod == 3: VerticalLayout {
+                    spacing: 6px;
+                    Line {
+                        label-width: 100px;
+                        title: "停止追踪";
+                        Dial { label: "抬起时停止追踪"; lo: 1; hi: 26; low: 2; value: S.lift; changed(v) => { S.set(Item.lift, 0, v); } }
+                    }
+                    Line {
+                        label-width: 100px;
+                        title: "恢复追踪";
+                        Dial { label: "落下时恢复追踪"; lo: 1; hi: 26; limit: S.land-top; value: S.land; changed(v) => { S.set(Item.land, 0, v); } }
+                    }
+                }
+                if S.lod == 3: HorizontalLayout {
+                    spacing: 16px;
+                    Hint { text: "鼠标每次开机后，要点一次才生效"; vertical-alignment: center; horizontal-stretch: 1; }
+                    VerticalLayout { alignment: center; Button { text: "重新生效"; enabled: S.ready && S.lod-saved; clicked => { S.act(Act.reapply, 0); } } }
+                }
+            }
+        }
+        Card {
+            width: ((root.width - 2 * T.gutter(root.width)) * 0.34).clamp(272px, 340px);
+            gap: 18px;
+            Group {
+                title: "旋转角度";
+                tip: "修正横移时光标走斜";
+                was: S.angle-was;
+                note: S.has-angle ? "" : "未读到";
+                revert => { S.revert(Item.angle); }
+                if S.has-angle: Dial { label: "旋转角度"; lo: -44; hi: 44; from: 0; unit: "°"; value: S.angle; changed(v) => { S.set(Item.angle, 0, v); } }
+            }
+            Rule { }
+            Line {
+                strong: true;
+                title: "自动休眠";
+                was: S.sleep-was;
+                hint: S.has-sleep ? S.sleep-hint : "未读到";
+                revert => { S.revert(Item.sleep); }
+                if S.has-sleep: NumberBox { width: 88px; label: "自动休眠"; lo: 15; hi: 65535; unit: "秒"; value: S.sleep; enabled: S.ready; changed(v) => { S.set(Item.sleep, 0, v); } }
+            }
+            Rule { }
+            Group {
+                title: "低电量阈值";
+                tip: "无线 1000 Hz 及以下时，电量低于它就进入低电量模式";
+                was: S.battery-was;
+                note: S.has-battery ? "" : "未读到";
+                revert => { S.revert(Item.battery); }
+                if S.has-battery: Dial { label: "低电量阈值"; lo: 0; hi: 100; low: 5; unit: "%"; value: S.battery; changed(v) => { S.set(Item.battery, 0, v); } }
+            }
+            Rule { }
+            Group {
+                title: "接收器指示灯";
+                was: S.leds-was;
+                note: S.has-leds ? "" : S.wired ? "需要无线连接" : "未读到";
+                revert => { S.revert(Item.led); }
+                if S.has-leds: VerticalLayout {
+                    spacing: 6px;
+                    for led[i] in S.leds: Line {
+                        label-width: 56px;
+                        title: "灯 \{i + 1}";
+                        Select { label: "第 \{i + 1} 个灯"; items: S.led-choices; current: led; enabled: S.ready; picked(v) => { S.set(Item.led, i, v); } }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// 底面的传感器特写，从卡片上沿伸进来，往下淡出
+component Closeup inherits Rectangle {
+    height: 168px;
+    Rectangle {
+        y: -15px;
+        height: parent.height + 15px;
+        clip: true;
+        UnderShot { k: 2.5px; y: -82px; opacity: S.trouble == "" ? 1 : 0.35; }
+        Rectangle { y: parent.height - 56px; height: 56px; background: @linear-gradient(0deg, T.card, T.card.with-alpha(0)); }
+    }
+}
+
+// 传感器页右边：实测的扫描率，以及和原厂不同的项
+component Readout inherits Card {
+    gap: 14px;
+    Closeup { }
+    VerticalLayout {
+        spacing: 2px;
+        Text { text: S.hz-title; color: T.dim; font-size: 12px; }
+        Text { text: S.hz; color: T.text; font-size: 28px; font-weight: 700; font-family: T.digits; }
+        if S.hz-note != "": Hint { text: S.hz-note; }
+    }
+    if S.compare.length > 0: Rule { }
+    if S.compare.length > 0: VerticalLayout {
+        Hint { height: 24px; text: "和原厂不同"; }
+        for c in S.compare: HorizontalLayout {
+            height: 28px;
+            accessible-role: text;
+            accessible-label: "\{c.name}，原厂\{c.stock}，现在\{c.now}";
+            Text { text: c.name; color: T.text; font-size: 12px; horizontal-stretch: 1; vertical-alignment: center; }
+            Text { text: "\{c.stock} → "; color: T.dim; font-size: 12px; vertical-alignment: center; }
+            Text { text: c.now; color: T.text; font-size: 12px; vertical-alignment: center; }
+        }
+    }
+}
+
+component Sensor inherits Scroll {
+    content-height: all.preferred-height;
+    edge: true;
+    all := HorizontalLayout {
+        x: T.gutter(root.width);
+        width: root.width - 2 * self.x;
+        padding-bottom: 20px;
+        spacing: 14px;
+        VerticalLayout {
+            horizontal-stretch: 1;
+            spacing: 14px;
+            if S.sensor-notice != "": Notice { text: S.sensor-notice; }
+            Card {
+                Group {
+                    title: "手感";
+                    was: S.feel-was;
+                    revert => { S.revert(Item.feel); }
+                    Segments { label: "手感"; items: ["原厂", "接近 V3 Pro", "零死区", "全部为零"]; current: S.feel; enabled: S.ready; picked(i) => { S.set(Item.feel, i, 0); } }
+                    Line {
+                        label-width: 190px;
+                        title: "静止死区";
+                        tip: "停住后要移动多少才有反应";
+                        Dial { label: "静止死区"; lo: 0; hi: 63; from: 40; stock: 40; value: S.deadzone; changed(v) => { S.set(Item.deadzone, 0, v); } }
+                    }
+                    Line {
+                        label-width: 190px;
+                        title: "落地平滑";
+                        tip: "抬起再放下后，开头一段的平滑";
+                        Dial { label: "落地平滑"; lo: 0; hi: 32; from: 32; stock: 32; value: S.landing; changed(v) => { S.set(Item.landing, 0, v); } }
+                    }
+                    Line {
+                        title: "静止时降低 CPI";
+                        tip: "鼠标不动时，传感器临时降低精度";
+                        Switch { label: "静止时降低 CPI"; on: S.downshift; enabled: S.ready; changed(v) => { S.set(Item.downshift, 0, v ? 1 : 0); } }
+                    }
+                }
+            }
+            Card {
+                Group {
+                    title: "扫描率（Hz）";
+                    tip: "传感器每秒采样的次数，越高越耗电";
+                    was: S.scan-was;
+                    revert => { S.revert(Item.scan); }
+                    Segments { label: "扫描率"; items: ["跟随回报率", "至少 4000", "固定 8000", "固定 16000"]; current: S.scan; enabled: S.ready; picked(i) => { S.set(Item.scan, i, 0); } }
+                    if S.scan-other != "": Hint { text: S.scan-other; }
+                    Line {
+                        title: "帧同步";
+                        tip: "让传感器采样和回报对齐";
+                        Switch { label: "帧同步"; on: S.sync; enabled: S.ready; changed(v) => { S.set(Item.sync, 0, v ? 1 : 0); } }
+                    }
+                }
+            }
+            Card {
+                Group {
+                    title: "其他";
+                    was: S.habit-was;
+                    revert => { S.revert(Item.rest); }
+                    Line {
+                        title: "休息模式";
+                        tip: "鼠标不动时减少采样，省电";
+                        Switch { label: "休息模式"; on: S.rest; enabled: S.ready; changed(v) => { S.set(Item.rest, 0, v ? 1 : 0); } }
+                    }
+                    Line {
+                        title: "直线修正";
+                        tip: "把接近水平或竖直的移动拉直";
+                        Switch { label: "直线修正"; on: S.snap; enabled: S.ready; changed(v) => { S.set(Item.snap, 0, v ? 1 : 0); } }
+                    }
+                }
+            }
+        }
+        VerticalLayout {
+            alignment: start;
+            Readout { width: ((root.width - 2 * T.gutter(root.width)) * 0.34).clamp(272px, 340px); }
+        }
+    }
+}
+
+// 原厂固件时的传感器页：刷了能多调什么
+component Offer inherits Scroll {
+    content-height: all.preferred-height;
+    edge: true;
+    all := HorizontalLayout {
+        x: T.gutter(root.width);
+        width: root.width - 2 * self.x;
+        padding-bottom: 20px;
+        spacing: 14px;
+        Card {
+            horizontal-stretch: 1;
+            Text { text: "打补丁后能多调的设置"; font-size: 16px; font-weight: 700; color: T.text; }
+            VerticalLayout {
+                for row[i] in [
+                    { name: "", hint: "", stock: "原厂", ours: "补丁" },
+                    { name: "静止死区", hint: "停住后要移动多少才有反应", stock: "40", ours: "0 到 63" },
+                    { name: "落地平滑", hint: "抬起再放下后，开头一段的平滑", stock: "32", ours: "0 到 32" },
+                    { name: "静止时降低 CPI", hint: "鼠标不动时，传感器临时降低精度", stock: "开", ours: "可关" },
+                    { name: "扫描率", hint: "传感器每秒采样的次数", stock: "跟随回报率", ours: "最高 16000 Hz" },
+                    { name: "帧同步", hint: "让传感器采样和回报对齐", stock: "开", ours: "可关" },
+                    { name: "休息模式", hint: "鼠标不动时减少采样，省电", stock: "关", ours: "可开" },
+                    { name: "直线修正", hint: "把接近水平或竖直的移动拉直", stock: "关", ours: "可开" },
+                ]: Rectangle {
+                    height: i == 0 ? 28px : 54px;
+                    accessible-role: text;
+                    accessible-label: i == 0 ? "" : "\{row.name}，原厂\{row.stock}，打补丁后\{row.ours}";
+                    if i > 0: Rectangle { y: 0; height: 1px; background: T.line; }
+                    HorizontalLayout {
+                        spacing: 12px;
+                        VerticalLayout {
+                            alignment: center;
+                            spacing: 2px;
+                            horizontal-stretch: 1;
+                            Text { text: row.name; color: T.text; }
+                            if row.hint != "": Hint { text: row.hint; }
+                        }
+                        Text { width: 84px; text: row.stock; color: T.dim; font-size: i == 0 ? 12px : 14px; vertical-alignment: center; }
+                        Text { width: 104px; text: row.ours; color: i == 0 ? T.dim : T.text; font-size: i == 0 ? 12px : 14px; vertical-alignment: center; }
+                    }
+                }
+            }
+        }
+        VerticalLayout {
+            alignment: start;
+            Card {
+                width: ((root.width - 2 * T.gutter(root.width)) * 0.34).clamp(272px, 340px);
+                Closeup { }
+                VerticalLayout {
+                    spacing: 4px;
+                    Hint { text: "基于 v1.04.01，可以刷回原厂"; }
+                    Hint { text: "可能刷坏鼠标并失去保修"; color: T.warn; }
+                }
+                VerticalLayout {
+                    spacing: 8px;
+                    Button { kind: primary; text: "刷机步骤"; clicked => { S.page = 1; } }
+                    if !S.demo: Button { text: "打开演示"; enabled: S.idle; clicked => { S.act(Act.demo-custom, 0); } }
+                }
+            }
+        }
+    }
+}
+
+component Curve inherits Rectangle {
+    in-out property <int> watch;
+    in property <bool> used;            // 现在的模式真的在用这条曲线
+    height: 300px;
+    property <color> ink: used ? T.accent : T.dim;
+    // 两边各留半个数值框，下面的框才能和控制点对齐
+    property <length> left: 62px;
+    property <length> plot-w: self.width - left - 34px;
+    property <length> plot-h: self.height - 42px;
+    for v in 4: Rectangle {
+        x: 0;
+        y: 10px + root.plot-h * (1 - v / 3) - 8px;
+        width: parent.width;
+        height: 16px;
+        Text { x: 0; text: "\{v}×"; color: T.dim; font-size: 12px; font-family: T.digits; }
+        Rectangle { x: 28px; width: parent.width - 28px; height: 1px; background: v == 1 ? T.track : T.line; }
+    }
+    Path {
+        x: root.left;
+        y: 10px;
+        width: root.plot-w;
+        height: root.plot-h;
+        viewbox-width: 249;
+        viewbox-height: 3;
+        fit: fill;
+        fill: @linear-gradient(180deg, root.ink.with-alpha(root.used ? 0.24 : 0.12), root.ink.with-alpha(0.02));
+        commands: "\{S.curve-line} L249 3 L0 3 Z";
+    }
+    if S.saved-line != "": Path {
+        x: root.left;
+        y: 10px;
+        width: root.plot-w;
+        height: root.plot-h;
+        viewbox-width: 249;
+        viewbox-height: 3;
+        fit: fill;
+        stroke: T.dim;
+        stroke-width: 1.5px;
+        stroke-dash-array: [5px, 5px];
+        commands: S.saved-line;
+    }
+    Path {
+        x: root.left;
+        y: 10px;
+        width: root.plot-w;
+        height: root.plot-h;
+        viewbox-width: 249;
+        viewbox-height: 3;
+        fit: fill;
+        stroke: root.ink;
+        stroke-width: 2.5px;
+        stroke-line-join: round;
+        stroke-line-cap: round;
+        commands: S.curve-line;
+    }
+    for v[i] in S.nodes: Rectangle {
+        x: root.left + root.plot-w * i / 4 - 15px;
+        y: 10px + root.plot-h * (1 - min(v, 3) / 3) - 15px;
+        width: 30px;
+        height: 30px;
+        accessible-role: slider;
+        accessible-label: "第 \{i + 1} 个控制点";
+        accessible-value: v.to-fixed(2);
+        accessible-value-minimum: 0.25;
+        accessible-value-maximum: 3;
+        accessible-value-step: 0.05;
+        accessible-action-increment => { S.set(Item.node, i, v + 0.05); }
+        accessible-action-decrement => { S.set(Item.node, i, v - 0.05); }
+        Rectangle {
+            width: dot.has-hover || dot.pressed ? 18px : 14px;
+            height: self.width;
+            border-radius: self.width / 2;
+            background: T.card;
+            border-width: 3px;
+            border-color: root.ink;
+            animate width { duration: 120ms; }
+        }
+        dot := Press {
+            enabled: S.ready;
+            radius: 15px;
+            mouse-cursor: MouseCursor.ns-resize;
+            changed has-hover => { if (self.has-hover) { root.watch = i; } }
+            changed focused => { if (self.focused) { root.watch = i; } }
+            act => { }
+            moved => {
+                if (self.pressed && self.mouse-y != self.pressed-y) {
+                    S.set(Item.node, i, 3 * (1 - (parent.y + self.mouse-y - 10px) / root.plot-h));
+                }
+            }
+            key(e) => {
+                if (e.text == Key.UpArrow) { S.set(Item.node, i, v + 0.05); return accept; }
+                if (e.text == Key.DownArrow) { S.set(Item.node, i, v - 0.05); return accept; }
+                return reject;
+            }
+        }
+    }
+    Text { x: root.left - self.width / 2; y: parent.height - 18px; text: "慢"; color: T.dim; font-size: 12px; }
+    Text { x: root.left + (root.plot-w - self.width) / 2; y: parent.height - 18px; text: "移动速度"; color: T.dim; font-size: 12px; }
+    Text { x: root.left + root.plot-w - self.width / 2; y: parent.height - 18px; text: "快"; color: T.dim; font-size: 12px; }
+}
+
+component Dynamic inherits Scroll {
+    property <int> watch: 4;    // 正在看第几个控制点
+    property <bool> used: S.dynamic && S.mode == 3;
+    content-height: all.preferred-height;
+    edge: true;
+    all := VerticalLayout {
+        x: T.gutter(root.width);
+        width: root.width - 2 * self.x;
+        padding-bottom: 20px;
+        spacing: 14px;
+        alignment: start;
+        Card {
+            Group {
+                title: "模式";
+                was: S.dynamic-was;
+                note: S.has-dynamic ? "" : "未读到";
+                revert => { S.revert(Item.dynamic); }
+                if S.has-dynamic: Segments { label: "模式"; items: ["经典", "自然", "跳跃", "自定义曲线"]; current: S.mode; enabled: S.ready; picked(i) => { S.set(Item.mode, i, 0); } }
+                if S.has-dynamic: Line {
+                    label-width: 190px;
+                    title: "起效阈值";
+                    Dial { label: "起效阈值"; lo: 0; hi: 250; value: S.threshold; changed(v) => { S.set(Item.threshold, 0, v); } }
+                }
+            }
+        }
+        Card {
+            Group {
+                title: "自定义曲线";
+                was: S.curve-was;
+                note: S.has-curve ? S.node-notes[root.watch] : "";
+                revert => { S.revert(Item.node); }
+                if !S.has-curve: Hint { text: "鼠标断电后读不出曲线，但曲线还在。新建并应用会覆盖它。"; }
+                if !S.has-curve: HorizontalLayout {
+                    alignment: start;
+                    Button { text: "新建曲线"; enabled: S.ready; clicked => { S.act(Act.new-curve, 0); } }
+                }
+                if S.has-curve: Curve {
+                    watch <=> root.watch;
+                    used: root.used;
+                    height: (root.height - 344px).clamp(250px, 420px);
+                }
+                if S.has-curve: Rectangle {
+                    height: 34px;
+                    for v[i] in S.nodes: NumberBox {
+                        x: 62px + (parent.width - 96px) * i / 4 - self.width / 2;
+                        width: 68px;
+                        label: "第 \{i + 1} 个控制点";
+                        lo: 0.25;
+                        hi: 3;
+                        step: 0.05;
+                        digits: 2;
+                        value: v;
+                        enabled: S.ready;
+                        changed focused => { if (self.focused) { root.watch = i; } }
+                        changed(n) => { S.set(Item.node, i, n); }
+                    }
+                }
+                if S.has-curve && S.has-dynamic && !root.used: HorizontalLayout {
+                    alignment: start;
+                    Button { text: "使用这条曲线"; enabled: S.ready; clicked => { S.act(Act.use-curve, 0); } }
+                }
+            }
+        }
+    }
+}
+
+// 一个键：名字、动作，键盘按键时多一行组合键
+component KeyField {
+    in property <int> index;
+    property <KeyInfo> k: S.keys[index];
+    out property <bool> hot: area.has-hover || pick.hovered;
+    height: 116px;
+    area := TouchArea { height: 66px; y: 0; }
+    VerticalLayout {
+        alignment: start;
+        spacing: 7px;
+        HorizontalLayout {
+            height: 20px;
+            spacing: 8px;
+            Text { text: k.name; color: T.text; font-weight: 700; vertical-alignment: center; horizontal-stretch: 0; }
+            if k.was != "": Was { name: k.name; text: k.was; clicked => { S.act(Act.reset-key, index); } }
+            Rectangle { horizontal-stretch: 1; }
+            if k.was == "" && !k.stock: Tool {
+                y: -3px;
+                text: "\{k.name}恢复为“\{k.stock-text}”";
+                icon: @image-url("icon/undo.svg");
+                enabled: S.ready;
+                clicked => { S.act(Act.reset-key, index); }
+            }
+        }
+        pick := Select { label: k.name; items: S.actions; current: k.action; text: k.text; enabled: S.ready; picked(i) => { S.set(Item.action, index, i); } }
+        if k.keyboard: HorizontalLayout {
+            spacing: 4px;
+            Chip { text: "Ctrl"; on: k.ctrl; enabled: S.ready; changed(v) => { S.set(Item.modifier, index, v ? 1 : -1); } }
+            Chip { text: "Shift"; on: k.shift; enabled: S.ready; changed(v) => { S.set(Item.modifier, index, v ? 2 : -2); } }
+            Chip { text: "Alt"; on: k.alt; enabled: S.ready; changed(v) => { S.set(Item.modifier, index, v ? 4 : -4); } }
+            Chip { text: "Win"; on: k.win; enabled: S.ready; changed(v) => { S.set(Item.modifier, index, v ? 8 : -8); } }
+        }
+        if k.keyboard: Select { label: "\{k.name}的键盘按键"; items: S.usages; current: k.usage; enabled: S.ready; picked(i) => { S.set(Item.usage, index, i); } }
+        if k.note != "": Hint { text: k.note; }
+    }
+}
+
+component Mask inherits Image {
+    in property <bool> hot;
+    in property <bool> changed-key;
+    width: 100%;
+    height: 100%;
+    image-fit: fill;
+    colorize: T.accent;
+    opacity: hot ? 0.62 : changed-key ? 0.36 : 0;
+    animate opacity { duration: 120ms; }
+}
+
+// 从键画到设置框的引线，坐标相对页面
+component Lead inherits Path {
+    in property <length> x0;
+    in property <length> y0;
+    in property <length> x1;
+    in property <length> y1;
+    in property <bool> hot;
+    x: 0;
+    y: 0;
+    width: 100%;
+    height: 100%;
+    viewbox-width: self.width / 1px;
+    viewbox-height: self.height / 1px;
+    stroke: hot ? T.accent : T.dim.with-alpha(0.8);
+    stroke-width: hot ? 2px : 1.2px;
+    property <length> bend: x1 > x0 ? x1 - 22px : x1 + 22px;
+    commands: "M \{x0 / 1px} \{y0 / 1px} L \{bend / 1px} \{y1 / 1px} L \{x1 / 1px} \{y1 / 1px}";
+}
+component Dot inherits Rectangle {
+    in property <bool> hot;
+    in property <length> at-x;
+    in property <length> at-y;
+    x: at-x - 4px;
+    y: at-y - 4px;
+    width: 8px;
+    height: 8px;
+    border-radius: 4px;
+    background: hot ? T.accent : T.dark ? #55595f : #c5c9cf;
+    border-width: 1.5px;
+    border-color: T.dark ? #ffffff : #24262a;
+}
+
+component Keys inherits Scroll {
+    content-height: board.height + 20px;
+    if S.keys.length == 0: Hint { x: board.x; y: 0; text: "未读到按键设置"; }
+    board := Rectangle {
+        visible: S.keys.length > 0;
+        x: T.gutter(root.width);
+        y: 0;
+        width: root.width - 2 * self.x;
+        height: max(482px, root.height - 20px);
+        background: T.card;
+        border-radius: 10px;
+        border-width: 1px;
+        border-color: T.dark ? transparent : T.line;
+        property <float> fit: min(self.height / 500px, (self.width - 430px) / 374px).clamp(0.9, 1.4);
+        property <length> k: 3.1px * fit;       // 正面图每毫米
+        property <length> k2: 1.55px * fit;     // 底面图每毫米
+        property <length> art: 374px * fit;     // 两张图连同引线占的宽度
+        property <length> side: ((self.width - 48px - art) / 2).clamp(150px, 270px);
+        property <length> left: (self.width - 2 * side - art) / 2;
+        property <length> right: self.width - left - side;
+        property <length> mid: left + side + 36px * fit + 32 * k;
+        property <length> top-x: mid - 44.5 * k;
+        property <length> top-y: (self.height - 151.1 * k) / 2;
+        property <length> step: (self.height - 194px) / 2;
+        property <length> row1: 24px;
+        property <length> row2: row1 + step;
+        property <length> row3: row2 + step;
+        property <length> under-x: mid + 32 * k + 14px * fit - 12.5 * k2;
+        property <length> under-y: row3 + 44px - 85 * k2;
+        pure function px(mm: float) -> length { return mid + mm * k; }
+        pure function py(mm: float) -> length { return top-y + (12 + mm) * k; }
+
+        TopShot {
+            k: board.k;
+            x: board.top-x;
+            y: board.top-y;
+            Mask { source: @image-url("img/key-left.png"); hot: f0.hot || t0.has-hover; changed-key: S.keys[0].was != ""; }
+            Mask { source: @image-url("img/key-right.png"); hot: f1.hot || t1.has-hover; changed-key: S.keys[1].was != ""; }
+            Mask { source: @image-url("img/key-wheel.png"); hot: f2.hot || t2.has-hover; changed-key: S.keys[2].was != ""; }
+            Mask { source: @image-url("img/key-back.png"); hot: f3.hot || t3.has-hover; changed-key: S.keys[3].was != ""; }
+            Mask { source: @image-url("img/key-front.png"); hot: f4.hot || t4.has-hover; changed-key: S.keys[4].was != ""; }
+            t0 := TouchArea { x: 16 * board.k; y: 14 * board.k; width: 28 * board.k; height: 58 * board.k; }
+            t1 := TouchArea { x: 45 * board.k; y: 14 * board.k; width: 28 * board.k; height: 58 * board.k; }
+            t2 := TouchArea { x: 39.5 * board.k; y: 27 * board.k; width: 10 * board.k; height: 21 * board.k; }
+            t4 := TouchArea { x: 11 * board.k; y: 53 * board.k; width: 6 * board.k; height: 18 * board.k; }
+            t3 := TouchArea { x: 11 * board.k; y: 72.5 * board.k; width: 6 * board.k; height: 20 * board.k; }
+        }
+        UnderShot {
+            k: board.k2;
+            x: board.under-x;
+            y: board.under-y;
+            Mask { source: @image-url("img/key-dpi.png"); hot: f5.hot || t5.has-hover; changed-key: S.keys[5].was != ""; opacity: self.hot ? 0.8 : self.changed-key ? 0.6 : 0; }
+            t5 := TouchArea { x: 24 * board.k2; y: 65 * board.k2; width: 9 * board.k2; height: 10 * board.k2; }
+        }
+        Lead { hot: f0.hot || t0.has-hover; x0: board.px(-17); y0: board.py(19); x1: board.left + board.side; y1: board.row1 + 44px; }
+        Lead { hot: f4.hot || t4.has-hover; x0: board.px(-30.2); y0: board.py(49.5); x1: board.left + board.side; y1: board.row2 + 44px; }
+        Lead { hot: f3.hot || t3.has-hover; x0: board.px(-30.2); y0: board.py(69); x1: board.left + board.side; y1: board.row3 + 44px; }
+        Lead { hot: f1.hot || t1.has-hover; x0: board.px(17); y0: board.py(14); x1: board.right; y1: board.row1 + 44px; }
+        Lead { hot: f2.hot || t2.has-hover; x0: board.px(0); y0: board.py(27); x1: board.right; y1: board.row2 + 44px; }
+        Lead { hot: f5.hot || t5.has-hover; x0: board.under-x + 76.5 * board.k2; y0: board.row3 + 44px; x1: board.right; y1: board.row3 + 44px; }
+        Dot { hot: f0.hot || t0.has-hover; at-x: board.px(-17); at-y: board.py(19); }
+        Dot { hot: f4.hot || t4.has-hover; at-x: board.px(-30.2); at-y: board.py(49.5); }
+        Dot { hot: f3.hot || t3.has-hover; at-x: board.px(-30.2); at-y: board.py(69); }
+        Dot { hot: f1.hot || t1.has-hover; at-x: board.px(17); at-y: board.py(14); }
+        Dot { hot: f2.hot || t2.has-hover; at-x: board.px(0); at-y: board.py(27); }
+        Dot { hot: f5.hot || t5.has-hover; at-x: board.under-x + 28.2 * board.k2; at-y: board.under-y + 69.7 * board.k2; }
+
+        f0 := KeyField { index: 0; x: board.left; y: board.row1; width: board.side; }
+        f4 := KeyField { index: 4; x: board.left; y: board.row2; width: board.side; }
+        f3 := KeyField { index: 3; x: board.left; y: board.row3; width: board.side; }
+        f1 := KeyField { index: 1; x: board.right; y: board.row1; width: board.side; }
+        f2 := KeyField { index: 2; x: board.right; y: board.row2; width: board.side; }
+        f5 := KeyField { index: 5; x: board.right; y: board.row3; width: board.side; }
+    }
+}
+
+component Step inherits HorizontalLayout {
+    in property <int> number;
+    in property <string> name;
+    in property <string> hint;
+    in property <bool> done;
+    spacing: 14px;
+    VerticalLayout {
+        alignment: start;
+        Rectangle {
+            width: 26px;
+            height: 26px;
+            border-radius: 13px;
+            background: root.done ? T.accent : T.field;
+            if root.done: Icon { size: 16px; source: @image-url("icon/check.svg"); colorize: T.on-accent; }
+            if !root.done: Text { text: root.number; color: T.dim; font-weight: 700; font-family: T.digits; }
+        }
+    }
+    VerticalLayout {
+        horizontal-stretch: 1;
+        spacing: 12px;
+        VerticalLayout {
+            spacing: 2px;
+            padding-top: 3px;
+            Text { text: root.name; font-weight: 700; color: T.text; }
+            Hint { text: root.hint; }
+        }
+        @children
+    }
+}
+
+component Firmware inherits Scroll {
+    property <bool> second;
+    property <bool> asking: S.dialog.length > 0;
+    property <bool> plugged: S.trouble == "" && S.wired;
+    property <bool> can: S.idle && S.updater && plugged && !S.demo;
+    changed asking => {
+        if (!asking && S.idle) {
+            if (second) { custom.focus(); } else { stock.focus(); }
+        }
+    }
+    content-height: all.preferred-height;
+    edge: true;
+    all := HorizontalLayout {
+        x: T.gutter(root.width);
+        width: root.width - 2 * self.x;
+        padding-bottom: 20px;
+        spacing: 14px;
+        VerticalLayout {
+            horizontal-stretch: 1;
+            spacing: 14px;
+            alignment: start;
+            Notice { text: S.demo ? "演示模式不能刷机" : "可能刷坏鼠标并失去保修"; }
+            Card {
+                gap: 18px;
+                Step {
+                    number: 1;
+                    name: "准备官方更新器";
+                    hint: S.updater ? "校验通过" : "版本 v1.04.01_r1，约 7.5 MB";
+                    done: S.updater;
+                    HorizontalLayout {
+                        alignment: start;
+                        spacing: 10px;
+                        if !S.updater: Button { kind: primary; text: "从官网下载"; enabled: S.idle; clicked => { S.act(Act.download, 0); } }
+                        Button { text: S.updater ? "更换…" : "选择文件…"; enabled: S.idle; clicked => { S.act(Act.browse, 0); } }
+                    }
+                }
+                Rule { }
+                Step {
+                    number: 2;
+                    name: "用数据线连接鼠标";
+                    hint: plugged ? "还要退出 Razer Synapse，拔掉接收器" : "退出 Razer Synapse，拔掉接收器";
+                    done: plugged;
+                }
+                Rule { }
+                Step {
+                    number: 3;
+                    name: "刷入固件";
+                    hint: "更新器里选“有线”。进度过 90% 后，至少 60 秒内不要拔线。";
+                    Line {
+                        title: "原厂固件 v1.04.01";
+                        hint: "第一次刷机先刷它，确认流程正常";
+                        stock := Button { width: 104px; text: "刷入原厂…"; enabled: can; clicked => { second = false; S.act(Act.flash-stock, 0); } }
+                    }
+                    Line {
+                        title: "固件补丁 v1.50.00";
+                        custom := Button { width: 104px; kind: S.custom ? Kind.normal : Kind.primary; text: "刷入补丁…"; enabled: can; clicked => { second = true; S.act(Act.flash-custom, 0); } }
+                    }
+                }
+            }
+        }
+        VerticalLayout {
+            alignment: start;
+            Card {
+                width: ((root.width - 2 * T.gutter(root.width)) * 0.34).clamp(272px, 340px);
+                Group {
+                    title: "指针失控时";
+                    Hint { text: "在本窗口按 Ctrl+Shift+R，再拔线关机 5 秒"; }
+                    Button { text: "清除传感器设置"; enabled: S.idle; clicked => { S.act(Act.rescue, 0); } }
+                }
+            }
+        }
+    }
+}
+
+// 还没读到过设置
+component Connect inherits Rectangle {
+    VerticalLayout {
+        alignment: center;
+        spacing: 8px;
+        Rectangle { height: 250px; TopShot { k: 1.65px; opacity: 0.4; } }
+        if S.busy != "": HorizontalLayout { alignment: center; Busy { size: 24px; } }
+        Text { text: S.busy == "" ? (S.trouble == "" ? "没有读到设置" : S.trouble) : S.brief ? "正在连接…" : S.busy; font-size: 20px; font-weight: 700; color: T.text; horizontal-alignment: center; wrap: word-wrap; }
+        if S.busy == "": Text { text: "插上数据线，或插上接收器并晃动鼠标"; color: T.dim; horizontal-alignment: center; wrap: word-wrap; }
+        if S.busy == "" && !S.demo: HorizontalLayout {
+            alignment: center;
+            padding-top: 12px;
+            Button { text: "打开演示"; enabled: S.idle; clicked => { S.act(Act.demo-custom, 0); } }
+        }
+        Rectangle { height: 30px; }
+    }
+}
+
+// 一直占着底部：有更改时页面不会变矮，正在操作的控件不会被顶走
+component Bar inherits Rectangle {
+    property <bool> idle: S.busy == "" && S.message == "" && S.pending == 0;
+    property <bool> waiting: S.busy == "" && S.message == "" && S.pending > 0;
+    // 长消息都是还要用户自己确认的，所以缩小字号、给复制按钮、不打勾
+    property <bool> long: S.busy == "" && S.message.character-count > 60;
+    height: 58px;
+    if S.page == 1 ? !idle : S.loaded || S.message != "": Rectangle {
+        background: T.rail;
+        Rectangle { y: 0; height: 1px; background: T.line; }
+        HorizontalLayout {
+            x: T.gutter(root.width);
+            width: root.width - 2 * self.x;
+            spacing: 12px;
+            if S.busy != "": VerticalLayout { alignment: center; Busy { } }
+            if S.busy == "" && S.message != "": VerticalLayout {
+                alignment: center;
+                Icon { source: S.failed || long ? @image-url("icon/warn.svg") : @image-url("icon/check.svg"); colorize: S.failed ? T.bad : long ? T.warn : T.accent; }
+            }
+            VerticalLayout {
+                alignment: center;
+                horizontal-stretch: 1;
+                accessible-role: text;
+                accessible-label: say.text;
+                accessible-live-region: polite;
+                say := Text {
+                    text: S.busy != "" ? S.busy : S.message != "" ? (S.no-left ? "\{S.message}　至少保留一个左键" : S.message) : idle ? (S.trouble != "" ? "" : "已同步") : S.no-left ? "至少保留一个左键" : S.pending-text;
+                    color: S.failed && S.busy == "" ? T.bad : idle ? T.dim : waiting && S.no-left ? T.warn : T.text;
+                    font-size: idle || long || waiting ? 12px : 14px;
+                    wrap: word-wrap;
+                    overflow: elide;
+                    max-height: 50px;
+                }
+            }
+            if S.busy == "" && S.message != "" && (S.failed || long): VerticalLayout {
+                alignment: center;
+                property <bool> copied;
+                all-text := TextInput { visible: false; width: 0px; height: 0px; text: S.message; changed text => { copied = false; } }
+                Button { kind: quiet; text: copied ? "已复制" : "复制"; enabled: S.idle; clicked => { all-text.select-all(); all-text.copy(); copied = true; } }
+            }
+            if S.busy == "" && S.message != "": VerticalLayout {
+                alignment: center;
+                Tool { text: "关闭"; icon: @image-url("icon/close.svg"); enabled: S.idle; clicked => { S.act(Act.dismiss, 0); } }
+            }
+            if S.pending > 0: VerticalLayout { alignment: center; Button { text: "放弃"; enabled: S.idle; clicked => { S.act(Act.discard, 0); } } }
+            VerticalLayout {
+                alignment: center;
+                Button { kind: primary; text: S.pending == 0 ? "应用" : "应用 \{S.pending} 项"; enabled: S.pending > 0 && S.idle && S.trouble == "" && !S.no-left; clicked => { S.act(Act.apply, 0); } }
+            }
+        }
+    }
+}
+
+export component Main inherits Window {
+    title: S.demo ? "b-razer-mods（演示）" : "b-razer-mods";
+    icon: @image-url("img/app.png");
+    preferred-width: 1120px;
+    preferred-height: 740px;
+    min-width: 1040px;
+    min-height: 620px;
+    background: T.page;
+    default-font-family: "Microsoft YaHei UI";
+    default-font-size: 14px;
+    forward-focus: scope;
+    property <bool> bare: !S.loaded && S.page != 1;     // 还没读到过设置
+    property <length> gutter: T.gutter(root.width - 212px);
+    property <color> chrome: T.rail;
+    changed chrome => { root.paint(); }
+    changed height => { T.view = root.height; }
+    init => { T.view = root.height; }
+    // 让正在打字的数值框收尾
+    public function commit() { if (S.dialog.length == 0) { scope.focus(); } }
+    public function paint() { S.paint(T.rail, T.dim, T.line); }
+    scope := FocusScope {
+        key-pressed(e) => {
+            if (e.text == Key.Escape && S.dialog.length > 0) { S.act(Act.cancel, 0); return accept; }
+            return reject;
+        }
+        // 点空白处让数值框失去焦点，把打了一半的数收尾
+        TouchArea {
+            enabled: S.dialog.length == 0;
+            pointer-event(e) => { if (e.kind == PointerEventKind.down) { scope.focus(); } }
+        }
+        HorizontalLayout {
+            x: 0;
+            y: 0;
+            width: 100%;
+            height: 100%;
+            Rail { width: 212px; }
+            VerticalLayout {
+                horizontal-stretch: 1;
+                Rectangle {
+                    height: 60px;
+                    if !bare: HorizontalLayout {
+                        x: root.gutter;
+                        width: parent.width - 2 * self.x;
+                        spacing: 12px;
+                        Text { text: ["传感器", "固件", "性能", "动态灵敏度", "按键"][S.page]; font-size: 20px; font-weight: 700; color: T.text; vertical-alignment: center; horizontal-stretch: 1; }
+                        if S.page == 1 && S.trouble == "": Text { text: S.receiver; color: T.dim; font-size: 12px; vertical-alignment: center; }
+                        if S.page == 0 && S.has-slot: Text { text: "自定义"; color: T.dim; font-size: 12px; vertical-alignment: center; }
+                        if S.page == 0 && S.has-slot: VerticalLayout { alignment: center; Switch { label: "自定义传感器设置"; on: S.slot; enabled: S.ready; changed(v) => { S.set(Item.slot, 0, v ? 1 : 0); } } }
+                        if S.page == 3 && S.has-dynamic: VerticalLayout { alignment: center; Switch { label: "动态灵敏度"; on: S.dynamic; enabled: S.ready; changed(v) => { S.set(Item.dynamic, 0, v ? 1 : 0); } } }
+                        if S.page == 4: VerticalLayout { alignment: center; Button { text: "恢复默认"; enabled: S.ready && !S.all-stock; clicked => { S.act(Act.reset-keys, 0); } } }
+                    }
+                }
+                if S.trouble != "" && S.loaded && S.page != 1: HorizontalLayout {
+                    padding-left: root.gutter;
+                    padding-right: root.gutter;
+                    padding-bottom: 14px;
+                    Notice { text: S.pending > 0 ? "\{S.trouble}，没应用的更改会保留" : S.trouble; }
+                }
+                if bare: Connect { vertical-stretch: 1; }
+                if !bare && S.page == 0 && S.has-slot: Sensor { }
+                if !bare && S.page == 0 && !S.has-slot && !S.custom: Offer { }
+                if !bare && S.page == 0 && !S.has-slot && S.custom: VerticalLayout {
+                    alignment: center;
+                    spacing: 14px;
+                    Text { text: "没有读到传感器设置"; font-size: 20px; font-weight: 700; color: T.text; horizontal-alignment: center; }
+                    HorizontalLayout { alignment: center; Button { text: "重新读取"; enabled: S.idle; clicked => { S.act(Act.refresh, 0); } } }
+                }
+                if S.page == 1: Firmware { }
+                if !bare && S.page == 2: Performance { }
+                if !bare && S.page == 3: Dynamic { }
+                if !bare && S.page == 4: Keys { }
+                Bar { }
+            }
+        }
+        if S.dialog.length > 0: Rectangle {
+            background: #00000088;
+            init => { no.focus(); }
+            TouchArea { scroll-event(e) => { accept } }
+            Rectangle {
+                width: 460px;
+                height: words.preferred-height;
+                background: T.card;
+                border-radius: 14px;
+                border-width: 1px;
+                border-color: T.field-line;
+                drop-shadow-blur: 32px;
+                drop-shadow-offset-y: 10px;
+                drop-shadow-color: T.shade;
+                accessible-role: groupbox;
+                accessible-label: S.dialog[0];
+                words := VerticalLayout {
+                    padding: 24px;
+                    spacing: 12px;
+                    Text { text: S.dialog[0]; font-size: 18px; font-weight: 700; color: T.text; wrap: word-wrap; }
+                    Text { text: S.dialog[1]; color: T.text; wrap: word-wrap; }
+                    HorizontalLayout {
+                        padding-top: 8px;
+                        spacing: 10px;
+                        Rectangle { }
+                        no := Button { text: "取消"; clicked => { S.act(Act.cancel, 0); } }
+                        Button { kind: primary; text: "继续刷入"; clicked => { S.act(Act.confirm, 0); } }
+                    }
+                }
+            }
+        }
+    }
+}

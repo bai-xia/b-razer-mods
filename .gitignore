@@ -1,0 +1,6 @@
+/target
+# 雷蛇版权文件及由它生成的更新器，禁止入库
+*.exe
+*.bin
+*.resources
+/patched

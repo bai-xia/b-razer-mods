@@ -1,0 +1,257 @@
+//! 载荷的纯逻辑：命令解析、持久槽、传感器寄存器重放、模式重定向。
+//! 不含任何地址访问，因此宿主机能直接单测；硬件访问都在 `main.rs`。
+#![no_std]
+#[cfg(test)]
+extern crate std;
+
+pub mod stock {
+    include!("stock.rs");
+}
+
+/// 刷入后设备上报的版本。跳过 1.13/1.14 号段：已有别的固件补丁在用，避免互相混淆。
+/// 官方更新器按字符串比较，只刷比设备更高的版本，因此回滚包要再高一点。
+pub const VERSION: [u8; 3] = [1, 50, 0];
+pub const ROLLBACK_VERSION: [u8; 3] = [1, 50, 99];
+
+pub const PAYLOAD_MAGIC: [u8; 4] = *b"VV4R";
+/// 报文参数区长度（90 字节报文去掉头 8 字节、校验和与保留字节）。
+pub const ARGS: usize = 80;
+pub const ACK: u8 = 0xAA;
+
+/// Class 0x0B cmd 0x86 的子命令。编号和已有的 V4 Pro 固件补丁一致，两边的工具都能读。
+pub mod op {
+    pub const WRITE: u8 = 1;
+    pub const READ: u8 = 2;
+    pub const STORE: u8 = 3;
+    pub const LOAD: u8 = 4;
+}
+
+pub mod flag {
+    pub const DISABLE_REST: u8 = 0x01;
+    pub const ANGLE_SNAP: u8 = 0x02;
+    pub const DOWNSHIFT: u8 = 0x04;
+    pub const SCAN_16K: u8 = 0x08;
+    pub const SYNC_OFF: u8 = 0x10;
+    pub const ALL: u8 = 0x1F;
+    /// STORE 的特殊取值：清空持久槽。
+    pub const CLEAR: u8 = 0xFF;
+}
+
+/// 板载 8 字节持久槽。字段顺序就是 Flash 布局，和已有的 V4 Pro 固件补丁一致，换着刷不会读错。
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Slot {
+    pub magic: u8,
+    pub flags: u8,
+    pub deadzone: u8,
+    pub land_a: u8,
+    pub land_b: u8,
+    /// 0=跟随回报率 2=4K 3=8K 4=16K；1 是历史遗留值，等同 0。
+    pub fps: u8,
+    pub reserved: [u8; 2],
+}
+
+impl Slot {
+    pub const MAGIC: u8 = 0xA5;
+    pub const EMPTY: Self = Self {
+        magic: 0,
+        flags: 0,
+        deadzone: 0,
+        land_a: 0,
+        land_b: 0,
+        fps: 0,
+        reserved: [0; 2],
+    };
+    /// 原厂手感对应的取值，清槽时用它把寄存器写回去。
+    pub const STOCK: Self = Self {
+        magic: Self::MAGIC,
+        flags: flag::DISABLE_REST | flag::DOWNSHIFT,
+        deadzone: 0x28,
+        land_a: 0x02,
+        land_b: 0x20,
+        fps: 0,
+        reserved: [0; 2],
+    };
+
+    pub fn active(&self) -> bool {
+        self.magic == Self::MAGIC
+    }
+    pub fn from_words([lo, hi]: [u32; 2]) -> Self {
+        let [magic, flags, deadzone, land_a] = lo.to_le_bytes();
+        let [land_b, fps, r0, r1] = hi.to_le_bytes();
+        Self { magic, flags, deadzone, land_a, land_b, fps, reserved: [r0, r1] }
+    }
+    pub fn to_words(self) -> [u32; 2] {
+        [
+            u32::from_le_bytes([self.magic, self.flags, self.deadzone, self.land_a]),
+            u32::from_le_bytes([self.land_b, self.fps, self.reserved[0], self.reserved[1]]),
+        ]
+    }
+}
+
+pub trait Sensor {
+    /// 返回 false 表示 SPI 出错。
+    fn write(&mut self, reg: u8, val: u8) -> bool;
+    fn read(&mut self, reg: u8) -> Option<u8>;
+}
+
+pub trait Device {
+    type Spi: Sensor;
+    /// 在总线唤醒期间执行 `f`；传感器句柄还没就绪时返回 None。
+    fn with_sensor<R>(&mut self, f: impl FnOnce(&mut Self::Spi) -> R) -> Option<R>;
+    fn load(&self) -> Slot;
+    /// 写入槽并立即落盘；返回 false 表示 Flash 没写成。
+    fn store(&mut self, slot: Slot) -> bool;
+}
+
+const BANK: u8 = 0x7F;
+/// 原厂代码写过的最大 bank。
+const BANK_MAX: u8 = 0x1F;
+
+fn put(s: &mut impl Sensor, reg: u8, val: u8) -> Option<()> {
+    s.write(reg, val).then_some(())
+}
+
+/// 读-改-写。读失败时放弃，不会把垃圾值写进传感器。
+fn modify(s: &mut impl Sensor, reg: u8, mask: u8, bits: u8) -> Option<()> {
+    let old = s.read(reg)?;
+    put(s, reg, (old & !mask) | (bits & mask))
+}
+
+/// 把持久槽重放到传感器。要求总线已唤醒；无论成败都会切回 bank 0。
+///
+/// 任何一次写失败都立即停下：bank 切换失败后继续写，会写进错误的 bank。
+pub fn apply(s: &mut impl Sensor, slot: Slot) -> bool {
+    if !slot.active() {
+        return true;
+    }
+    let done = replay(s, slot).is_some();
+    s.write(BANK, 0) && done
+}
+
+fn replay(s: &mut impl Sensor, slot: Slot) -> Option<()> {
+    let on = |f: u8| slot.flags & f != 0;
+    let pick = |f: u8, v: u8| if on(f) { v } else { 0 };
+
+    put(s, BANK, 0)?;
+    modify(s, 0x40, 0x80, pick(flag::DISABLE_REST, 0x80))?;
+    put(s, 0x56, pick(flag::ANGLE_SNAP, 0x0D))?;
+    put(s, BANK, 5)?;
+    modify(s, 0x44, 0x40, pick(flag::DOWNSHIFT, 0x40))?;
+    put(s, BANK, 6)?;
+    modify(s, 0x6B, 0x3F, slot.deadzone)?;
+    put(s, BANK, 12)?;
+    put(s, 0x4D, slot.land_a)?;
+    put(s, BANK, 24)?;
+    put(s, 0x54, slot.land_b)?;
+
+    // 0x41 = 原厂 40 拍锁相训练完成后的运行态。其他值说明处在 Mode E、训练中或已异步，一律不碰。
+    if !(on(flag::SYNC_OFF) || on(flag::SCAN_16K)) || s.read(0x40)? != 0x41 {
+        return Some(());
+    }
+    let div = s.read(0x41)?;
+    if !on(flag::SYNC_OFF) {
+        if div == 0x11 {
+            put(s, 0x41, 0x10)?; // 8K 锁相 -> 16K 锁相
+        }
+        return Some(());
+    }
+    put(s, BANK, 6)?;
+    // (分频, 帧周期) 必须是原厂 Mode A..D 的配对；Mode E 是 (0x14, 0x0D)，在这里被排除。
+    let div = match (div, s.read(0x57)?) {
+        (0x11, 0x64) if on(flag::SCAN_16K) => 0x10,
+        (0x11, 0x64) | (0x12, 0x32) | (0x13 | 0x14, 0x19) => div,
+        _ => return Some(()),
+    };
+    put(s, BANK, 24)?;
+    put(s, 0x40, 0x00)?;
+    put(s, 0x41, div)?;
+    put(s, 0x46, 0x00)?;
+    put(s, BANK, 7)?;
+    put(s, 0x40, 0x41)?; // 开启事务
+    put(s, BANK, 6)?;
+    put(s, 0x53, 0x01)?;
+    put(s, BANK, 7)?;
+    put(s, 0x40, 0x40) // 提交
+}
+
+/// 原厂主循环要进入模式 `requested`（0=8K 1=4K 2=2K 3=1K）时，实际该进哪个。
+/// 只升不降：传感器帧率低于 USB 回报率会造成跳点。
+pub fn dispatch(requested: u32, slot: Slot) -> u32 {
+    match slot.fps {
+        _ if !slot.active() => requested,
+        2 if requested != 0 => 1,
+        3 | 4 => 0,
+        _ => requested,
+    }
+}
+
+/// 写回报文 status 字节的错误码。
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Status {
+    Failed = 3,
+    Unsupported = 5,
+}
+
+pub struct Request<'a> {
+    pub cmd: u8,
+    pub len: u8,
+    pub args: &'a mut [u8; ARGS],
+}
+
+pub fn handle(req: Request, dev: &mut impl Device) -> Result<(), Status> {
+    let Request { cmd, len, args } = req;
+    if cmd == 0x8E {
+        // 0x86 借用了 0x8E 的处理体，这里补回原厂应答。
+        args[..6].copy_from_slice(&[4, 0, 0, 0, 0x08, 0x12]);
+        return Ok(());
+    }
+    match args[0] {
+        op @ (op::WRITE | op::READ) => {
+            let [_, bank, reg, val, ..] = *args;
+            if len < 4 || bank > BANK_MAX || reg >= BANK {
+                return Err(Status::Failed);
+            }
+            let done = dev
+                .with_sensor(|s| {
+                    let done = put(s, BANK, bank).and_then(|()| match op {
+                        op::WRITE => put(s, reg, val).map(|()| val),
+                        _ => s.read(reg),
+                    });
+                    done.filter(|_| s.write(BANK, 0))
+                })
+                .flatten();
+            args[3] = done.ok_or(Status::Failed)?;
+        }
+        op::STORE => {
+            let [_, flags, deadzone, land_a, land_b, fps, ..] = *args;
+            let (slot, live) = if flags == flag::CLEAR && len >= 2 {
+                (Slot::EMPTY, Slot::STOCK)
+            } else {
+                if len < 6 || flags & !flag::ALL != 0 || deadzone > 0x3F || fps > 4 {
+                    return Err(Status::Failed);
+                }
+                let magic = Slot::MAGIC;
+                let slot = Slot { magic, flags, deadzone, land_a, land_b, fps, reserved: [0; 2] };
+                (slot, slot)
+            };
+            let saved = dev.store(slot);
+            // 寄存器没写成不算失败：槽已保存，下次进入模式时会重放。
+            dev.with_sensor(|s| apply(s, live));
+            if !saved {
+                return Err(Status::Failed);
+            }
+        }
+        op::LOAD => {
+            let s = dev.load();
+            args[1..7].copy_from_slice(&[s.magic, s.flags, s.deadzone, s.land_a, s.land_b, s.fps]);
+        }
+        _ => return Err(Status::Unsupported),
+    }
+    args[0] = ACK;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests;

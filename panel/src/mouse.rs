@@ -1,0 +1,678 @@
+//! Viper V4 Pro 的 HID 协议：报文编解码、读写各项设置、按差异应用。
+//! 命令格式以原厂 v1.04.01 镜像的反汇编为准。
+use serde::{Deserialize, Serialize};
+use std::{fmt, thread::sleep, time::Duration};
+use vv4_firmware::{ACK, Slot, flag, op};
+
+/// 目前支持的鼠标
+pub const NAME: &str = "Viper V4 Pro";
+pub const VID: u16 = 0x1532;
+pub const PID_WIRED: u16 = 0x00E5;
+pub const PID_RECEIVER: u16 = 0x00E6;
+const TX_MOUSE: u8 = 0x1F;
+const TX_RECEIVER: u8 = 0xFF;
+
+pub const REPORT: usize = 91;
+pub type Report = [u8; REPORT];
+pub type Args = [u8; 80];
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Error {
+    /// 设备打不开或已拔出
+    Io(String),
+    /// 接收器在，但鼠标没连上
+    Asleep,
+    Timeout,
+    /// 固件回了失败码（3 失败、5 不支持）
+    Status(u8),
+    /// 写完读回不一致
+    Mismatch(&'static str),
+    Invalid(String),
+}
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self {
+            Error::Io(e) => write!(f, "设备读写失败：{e}"),
+            Error::Asleep => write!(f, "鼠标休眠或未连接"),
+            Error::Timeout => write!(f, "鼠标没有应答"),
+            Error::Status(s) => write!(f, "鼠标拒绝了命令（状态 {s}）"),
+            Error::Mismatch(what) => write!(f, "写入后读回不一致：{what}"),
+            Error::Invalid(e) => write!(f, "{e}"),
+        }
+    }
+}
+pub type Result<T> = std::result::Result<T, Error>;
+
+fn invalid<T>(msg: impl Into<String>) -> Result<T> {
+    Err(Error::Invalid(msg.into()))
+}
+
+pub trait Link: Send {
+    fn wired(&self) -> bool;
+    /// 发一条请求并取回应答参数区。
+    fn exchange(&mut self, req: &Report) -> Result<Args>;
+}
+
+pub fn xor(r: &Report) -> u8 {
+    r[3..=88].iter().fold(0, |a, b| a ^ b)
+}
+
+pub fn encode(tx: u8, class: u8, cmd: u8, len: u8, args: &[u8]) -> Report {
+    let mut r = [0; REPORT];
+    (r[2], r[6], r[7], r[8]) = (tx, len, class, cmd);
+    r[9..9 + args.len()].copy_from_slice(args);
+    r[89] = xor(&r);
+    r
+}
+
+/// 只有读命令允许重发；写命令没等到应答时靠读回判断，不能重发。
+pub fn is_read(req: &Report) -> bool {
+    req[8] & 0x80 != 0 && !(req[7..9] == [0x0B, 0x86] && matches!(req[9], op::WRITE | op::STORE))
+}
+
+/// `r` 是不是 `q` 的应答。固件排队应答时只比对 class/cmd，
+/// 连续发同一命令时可能拿到上一条的应答，所以成功应答还要核对回显的参数。
+pub fn is_reply(q: &Report, r: &Report) -> bool {
+    let echoed = match (q[7], q[8]) {
+        _ if r[1] != 2 => 9..9,
+        (0x00, 0xC0) | (0x04, 0x86) | (0x0B, 0x90 | 0x91 | 0x94) => 9..10,
+        (0x0B, 0x92) | (0x02, 0x8C) => 9..11,
+        (0x0B, 0x93) => 10..14,
+        (0x0B, 0x86) if matches!(q[9], op::WRITE | op::READ) => 10..12,
+        _ => 9..9,
+    };
+    r[0] == 0 && [2, 7, 8].iter().all(|&i| q[i] == r[i]) && r[89] == xor(r) && q[echoed.clone()] == r[echoed]
+}
+
+pub const RATES: [(u32, u8); 7] = [(8000, 1), (4000, 2), (2000, 4), (1000, 8), (500, 16), (250, 32), (125, 64)];
+pub const DPI: std::ops::RangeInclusive<u16> = 100..=50000;
+pub const CURVE_POINTS: usize = 250;
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Stage {
+    pub x: u16,
+    pub y: u16,
+    /// 含义未知，原样保留
+    pub extra: u16,
+}
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Dpi {
+    /// 从 0 起
+    pub active: usize,
+    pub stages: Vec<Stage>,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub enum Lod {
+    /// 0 低 1 中 2 高
+    Symmetric(u8),
+    /// 抬起 2..=26，落下 1..抬起
+    Asymmetric { lift: u8, land: u8 },
+}
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Dynamic {
+    pub enabled: bool,
+    /// 0 经典 1 自然 2 跳跃 3 自定义曲线
+    pub mode: u8,
+    /// 每种模式各存一份
+    pub thresholds: [u8; 4],
+}
+pub type Record = [u8; 7];
+/// 按键 ID，顺序即固件出厂表顺序。前 6 个可改，后两个是滚轮。
+pub const BUTTON_IDS: [u8; 8] = [0x01, 0x02, 0x03, 0x04, 0x05, 0x60, 0x09, 0x0A];
+pub const EDITABLE_BUTTONS: usize = 6;
+pub const DPI_CYCLE: Record = [6, 1, 6, 0, 0, 0, 0];
+
+pub fn is_left_click(r: &Record) -> bool {
+    r[0] == 1 && r[2] == 1
+}
+/// 底部键只有保持 DPI 循环动作，长按关机的计时才会启动。
+pub fn keeps_power_off(r: &Record) -> bool {
+    r[0] == 6 && r[2] == 6
+}
+
+/// 能安全写入的记录。固件的执行器不检查参数，越界值会变成奇怪的按键位或 DPI 档位；
+/// HyperShift（0C）要求第二层也写好，本面板不支持。原本就在鼠标里的记录不受此限制。
+pub fn record_ok(r: &Record) -> bool {
+    let word = |i| u16::from_be_bytes([r[i], r[i + 1]]);
+    match r[0] {
+        0 => true,
+        1 => matches!(r[2], 1..=5 | 9 | 0x0A),
+        2 => r[1] == 2,
+        6 => match r[2] {
+            1 | 2 | 4 | 6 | 7 => true,
+            3 => (1..=5).contains(&r[3]),
+            5 => DPI.contains(&word(3)) && DPI.contains(&word(5)),
+            _ => false,
+        },
+        0x0A => word(2) <= 0x23C,
+        0x0B => (1..=5).contains(&r[2]),
+        _ => false,
+    }
+}
+
+/// 鼠标的全部可调设置。None = 没读到（界面显示“未知”，也绝不写回）。
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    pub rate: Option<u32>,
+    pub dpi: Option<Dpi>,
+    pub lod: Option<Lod>,
+    pub sleep_s: Option<u16>,
+    pub low_battery: Option<u8>,
+    pub leds: Option<[u8; 3]>,
+    pub angle: Option<i8>,
+    pub dynamic: Option<Dynamic>,
+    /// 固件只能读回“本次开机后写入过”的曲线，断电后读不到是正常现象。
+    pub curve: Option<Vec<f32>>,
+    pub buttons: Option<[Record; 8]>,
+    /// 固件补丁的持久槽；None = 没打补丁
+    #[serde(with = "slot_serde")]
+    pub slot: Option<Slot>,
+}
+
+/// 每个设置项展开一次，按界面上的顺序。true 表示断电后本来就读不到，读不到不等于没有。
+macro_rules! each_field {
+    ($go:ident) => {
+        $go!(rate, "回报率", false);
+        $go!(dpi, "DPI", false);
+        $go!(lod, "抬起高度", false);
+        $go!(angle, "旋转角度", false);
+        $go!(sleep_s, "自动休眠", false);
+        $go!(low_battery, "低电量阈值", false);
+        $go!(leds, "接收器指示灯", false);
+        $go!(slot, "传感器", false);
+        $go!(dynamic, "动态灵敏度", false);
+        $go!(curve, "自定义曲线", true);
+        $go!(buttons, "按键", false);
+    };
+}
+impl Settings {
+    /// 设备重新读取后更新草稿：用户没改过的项、以及现在读不到的项跟随设备，改过的保留。
+    pub fn follow(&mut self, old: &Settings, new: &Settings) {
+        macro_rules! go {
+            ($f:ident, $name:literal, $volatile:literal) => {
+                if self.$f == old.$f || self.$f.is_none() || (new.$f.is_none() && !$volatile) {
+                    self.$f.clone_from(&new.$f);
+                }
+            };
+        }
+        each_field!(go);
+    }
+    /// 导入配置：只取文件里有、当前鼠标也读得到的项。
+    pub fn import(&mut self, file: &Settings) {
+        macro_rules! go {
+            ($f:ident, $name:literal, $volatile:literal) => {
+                if file.$f.is_some() && (self.$f.is_some() || $volatile) {
+                    self.$f.clone_from(&file.$f);
+                }
+            };
+        }
+        each_field!(go);
+    }
+    /// 与鼠标里不同的项目名
+    pub fn changes(&self, device: &Settings) -> Vec<&'static str> {
+        let mut names = vec![];
+        macro_rules! go {
+            ($f:ident, $name:literal, $volatile:literal) => {
+                if self.$f != device.$f {
+                    names.push($name);
+                }
+            };
+        }
+        each_field!(go);
+        names
+    }
+}
+
+const CURVE_NODES: [usize; 5] = [0, 62, 125, 187, 249];
+/// 从 250 点曲线取出 5 个控制点，吸附到 0.05。
+pub fn curve_nodes(curve: &[f32]) -> [f32; 5] {
+    CURVE_NODES.map(|i| (curve[i] * 20.0).round() / 20.0)
+}
+/// 5 个控制点之间线性插值成 250 点。
+pub fn curve_from(nodes: [f32; 5]) -> Vec<f32> {
+    let at = |i: usize| {
+        let t = i as f32 / (CURVE_POINTS - 1) as f32 * 4.0;
+        let k = (t as usize).min(3);
+        nodes[k] + (nodes[k + 1] - nodes[k]) * (t - k as f32)
+    };
+    (0..CURVE_POINTS).map(at).collect()
+}
+
+/// 落地平滑：滑块 0..=32 与寄存器 A/B 的换算。原厂 02/20 对应 32。
+pub fn landing_regs(v: u8) -> (u8, u8) {
+    if v < 32 { (v.min(16), v) } else { (0x02, 0x20) }
+}
+
+mod slot_serde {
+    use super::Slot;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    pub fn serialize<S: Serializer>(v: &Option<Slot>, s: S) -> Result<S::Ok, S::Error> {
+        v.map(Slot::to_words).serialize(s)
+    }
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Slot>, D::Error> {
+        // 标记字节不对的槽等于“关闭自定义设置”，统一成全 0，与清除后读回的一致
+        let slot = Option::<[u32; 2]>::deserialize(d)?.map(Slot::from_words);
+        Ok(slot.map(|s| if s.active() { s } else { Slot::EMPTY }))
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Info {
+    pub wired: bool,
+    pub version: [u8; 3],
+    pub receiver: Option<[u8; 3]>,
+    pub battery: Option<u8>,
+    pub charging: Option<bool>,
+}
+
+/// 帧同步相关的 5 个寄存器：b24:40 b24:41 b24:46 b6:57 b6:53
+pub const SYNC_REGS: [(u8, u8); 5] = [(24, 0x40), (24, 0x41), (24, 0x46), (6, 0x57), (6, 0x53)];
+
+/// 识别传感器当前模式：(帧率, 是否锁相)
+pub fn classify(regs: [u8; 5]) -> Option<(u32, bool)> {
+    let (hz, lock, period) = match (regs[1], regs[3]) {
+        (0x10, 0x64) => (16000, 0x80, 0x64),
+        (0x11, 0x64) => (8000, 0x80, 0x64),
+        (0x12, 0x32) => (4000, 0, 0x32),
+        (0x13, 0x19) => (2000, 0, 0x19),
+        (0x14, p @ (0x19 | 0x0D)) => (1000, 0, p),
+        _ => return None,
+    };
+    match regs {
+        [0x41, _, l, p, 2] if (l, p) == (lock, period) => Some((hz, true)),
+        [0x00, _, 0, p, 1] if p != 0x0D => Some((hz, false)),
+        _ => None,
+    }
+}
+
+/// 按持久槽推算传感器应处的模式。有线时原厂固件恒走 8K 模式。
+pub fn expected_mode(rate: u32, wired: bool, slot: Slot) -> (u32, bool) {
+    let requested = match rate {
+        _ if wired => 0,
+        8000.. => 0,
+        4000.. => 1,
+        2000.. => 2,
+        _ => 3,
+    };
+    let mode = vv4_firmware::dispatch(requested, slot);
+    let on = |f| slot.active() && slot.flags & f != 0;
+    let hz = [8000, 4000, 2000, 1000][mode as usize];
+    (if mode == 0 && on(flag::SCAN_16K) { 16000 } else { hz }, !on(flag::SYNC_OFF))
+}
+
+pub struct Mouse<'a>(pub &'a mut dyn Link);
+
+impl Mouse<'_> {
+    fn send(&mut self, class: u8, cmd: u8, len: u8, args: &[u8]) -> Result<Args> {
+        self.0.exchange(&encode(TX_MOUSE, class, cmd, len, args))
+    }
+    fn cmd(&mut self, class: u8, cmd: u8, args: &[u8]) -> Result<Args> {
+        self.send(class, cmd, args.len() as u8, args)
+    }
+    fn receiver(&mut self, class: u8, cmd: u8, args: &[u8]) -> Result<Args> {
+        if self.0.wired() {
+            return invalid("接收器设置只能在无线连接时读写");
+        }
+        self.0.exchange(&encode(TX_RECEIVER, class, cmd, args.len() as u8, args))
+    }
+
+    pub fn info(&mut self) -> Result<Info> {
+        let v = self.cmd(0x00, 0x87, &[0; 4])?;
+        Ok(Info {
+            wired: self.0.wired(),
+            version: [v[0], v[1], v[2]],
+            receiver: self.receiver(0x00, 0x93, &[0; 8]).ok().map(|a| [a[0], a[1], a[2]]),
+            battery: self.cmd(0x07, 0x80, &[0; 2]).ok().map(|a| percent(a[1])),
+            charging: self.cmd(0x07, 0x84, &[0; 2]).ok().map(|a| a[1] != 0),
+        })
+    }
+
+    pub fn settings(&mut self) -> Settings {
+        Settings {
+            rate: self.rate().ok(),
+            dpi: self.dpi().ok(),
+            lod: self.lod().ok(),
+            sleep_s: self.sleep_s().ok(),
+            low_battery: self.low_battery().ok(),
+            leds: self.leds().ok(),
+            angle: self.angle().ok(),
+            dynamic: self.dynamic().ok(),
+            curve: self.curve().ok(),
+            buttons: self.buttons().ok(),
+            slot: self.slot().ok(),
+        }
+    }
+
+    /// 把 `want` 与 `now` 的差异写进鼠标，每项写完都读回核对，遇错立即停下。返回改动的项目。
+    pub fn apply(&mut self, now: &Settings, want: &Settings) -> std::result::Result<Vec<&'static str>, (Vec<&'static str>, Error)> {
+        let mut done = vec![];
+        macro_rules! step {
+            ($name:literal, $field:ident, $set:ident) => {
+                if let (Some(old), Some(new)) = (&now.$field, &want.$field)
+                    && old != new
+                {
+                    if let Err(e) = self.$set(new) {
+                        return Err((done, e));
+                    }
+                    done.push($name);
+                }
+            };
+        }
+        // 先写槽再改回报率：固件保证槽里任何取值都不会让传感器帧率低于回报率，
+        // 而换挡时重新进入模式函数，新槽立刻生效。
+        step!("传感器", slot, set_slot);
+        step!("回报率", rate, set_rate);
+        step!("DPI", dpi, set_dpi);
+        step!("抬起高度", lod, set_lod);
+        step!("自动休眠", sleep_s, set_sleep_s);
+        step!("低电量阈值", low_battery, set_low_battery);
+        step!("接收器指示灯", leds, set_leds);
+        step!("旋转角度", angle, set_angle);
+        step!("动态灵敏度", dynamic, set_dynamic);
+        // 曲线放在动态灵敏度之后（0B:10 会清空固件的曲线缓冲区）；它读不到旧值也允许写。
+        // 所以只改了动态灵敏度时，也要把原来的曲线再写一遍。
+        if let Some(new) = &want.curve
+            && (now.curve.as_ref() != Some(new) || done.contains(&"动态灵敏度"))
+        {
+            if let Err(e) = self.set_curve(new) {
+                return Err((done, e));
+            }
+            done.push("自定义曲线");
+        }
+        step!("按键", buttons, set_buttons);
+        Ok(done)
+    }
+
+    // ---- 回报率 ----
+
+    fn rate_code(&mut self, selector: u8) -> Result<u8> {
+        Ok(self.cmd(0x00, 0xC0, &[selector, 0])?[1])
+    }
+    fn rate(&mut self) -> Result<u32> {
+        let code = match self.rate_code(0) {
+            Ok(c) if c != 0 => c,
+            _ => self.rate_code(1)?,
+        };
+        RATES.iter().find(|r| r.1 == code).map(|r| r.0).ok_or(Error::Mismatch("回报率"))
+    }
+    fn set_rate(&mut self, hz: &u32) -> Result<()> {
+        let Some(&(_, code)) = RATES.iter().find(|r| r.0 == *hz) else {
+            return invalid(format!("不支持的回报率 {hz}"));
+        };
+        // 必须先写 selector 1：先写 0 会让固件认为“当前值已相同”而跳过落盘。
+        // 应答结果不看，以读回为准。
+        let _ = self.cmd(0x00, 0x40, &[1, code]);
+        if self.wait_rate(code, 6, 150) {
+            return Ok(());
+        }
+        let bump = if code == 4 { 2 } else { 4 };
+        let _ = self.cmd(0x00, 0x40, &[0, bump]);
+        sleep(Duration::from_millis(220));
+        let _ = self.cmd(0x00, 0x40, &[1, code]);
+        if self.wait_rate(code, 8, 160) { Ok(()) } else { Err(Error::Mismatch("回报率")) }
+    }
+    fn wait_rate(&mut self, code: u8, tries: u32, ms: u64) -> bool {
+        (0..tries).any(|_| {
+            sleep(Duration::from_millis(ms));
+            self.rate_code(1) == Ok(code) && matches!(self.rate_code(0), Ok(c) if c == code || c == 0)
+        })
+    }
+
+    // ---- DPI ----
+
+    fn dpi(&mut self) -> Result<Dpi> {
+        let a = self.send(0x04, 0x86, 80, &[1])?;
+        let (active, count) = (a[1] as usize, a[2] as usize);
+        // 按键可以跳到档位数之外的档，这时 active > count；界面上不选中任何一档，重选即可修复
+        if !(1..=5).contains(&count) || !(1..=5).contains(&active) {
+            return Err(Error::Mismatch("DPI"));
+        }
+        let word = |i| u16::from_be_bytes([a[i], a[i + 1]]);
+        let stages = (0..count).map(|i| 4 + 7 * i).map(|o| Stage { x: word(o), y: word(o + 2), extra: word(o + 4) });
+        Ok(Dpi { active: active - 1, stages: stages.collect() })
+    }
+    fn set_dpi(&mut self, d: &Dpi) -> Result<()> {
+        // 固件不检查 DPI 范围，必须在这里拦住
+        if !(1..=5).contains(&d.stages.len())
+            || d.active >= d.stages.len()
+            || d.stages.iter().any(|s| !DPI.contains(&s.x) || !DPI.contains(&s.y))
+        {
+            return invalid("DPI 设置超出范围");
+        }
+        let mut a = [0; 80];
+        a[..3].copy_from_slice(&[1, d.active as u8 + 1, d.stages.len() as u8]);
+        for (i, s) in d.stages.iter().enumerate() {
+            let o = 3 + 7 * i;
+            a[o] = i as u8 + 1;
+            a[o + 1..o + 3].copy_from_slice(&s.x.to_be_bytes());
+            a[o + 3..o + 5].copy_from_slice(&s.y.to_be_bytes());
+            a[o + 5..o + 7].copy_from_slice(&s.extra.to_be_bytes());
+        }
+        self.cmd(0x04, 0x06, &a)?;
+        check("DPI", self.dpi()?, d)
+    }
+
+    // ---- 抬起高度 ----
+
+    fn lod(&mut self) -> Result<Lod> {
+        let a = self.cmd(0x0B, 0x8B, &[0, 4, 0, 0])?;
+        if a[2] != 4 {
+            return if a[3] <= 2 { Ok(Lod::Symmetric(a[3])) } else { Err(Error::Mismatch("抬起高度")) };
+        }
+        let a = self.send(0x0B, 0x85, 11, &[0, 4])?;
+        if a[3] > 25 || a[4] >= a[3] {
+            return Err(Error::Mismatch("抬起高度"));
+        }
+        Ok(Lod::Asymmetric { lift: a[3] + 1, land: a[4] + 1 })
+    }
+    /// 也供界面单独调用：原厂固件开机时只把对称档写进传感器，非对称值重启后要再发一次。
+    pub fn set_lod(&mut self, l: &Lod) -> Result<()> {
+        match *l {
+            Lod::Symmetric(level @ 0..=2) => {
+                self.cmd(0x0B, 0x03, &[0, 4, 1])?;
+                self.cmd(0x0B, 0x0B, &[0, 4, 1, level])?;
+            }
+            Lod::Asymmetric { lift: lift @ 2..=26, land } if land >= 1 && land < lift => {
+                self.cmd(0x0B, 0x03, &[0, 4, 1])?;
+                self.cmd(0x0B, 0x0B, &[0, 4, 4, 0])?;
+                self.cmd(0x0B, 0x05, &[0, 4, lift - 1, land - 1])?;
+            }
+            _ => return invalid("抬起高度超出范围"),
+        }
+        check("抬起高度", self.lod()?, l)
+    }
+
+    // ---- 电源 ----
+
+    fn sleep_s(&mut self) -> Result<u16> {
+        let a = self.cmd(0x07, 0x83, &[0; 2])?;
+        Ok(u16::from_be_bytes([a[0], a[1]]))
+    }
+    fn set_sleep_s(&mut self, s: &u16) -> Result<()> {
+        if *s < 15 {
+            return invalid("休眠时间不能小于 15 秒");
+        }
+        self.cmd(0x07, 0x03, &s.to_be_bytes())?;
+        check("自动休眠", self.sleep_s()?, s)
+    }
+    fn low_battery(&mut self) -> Result<u8> {
+        Ok(percent(self.cmd(0x07, 0x81, &[0])?[0]))
+    }
+    fn set_low_battery(&mut self, p: &u8) -> Result<()> {
+        if !(5..=100).contains(p) {
+            return invalid("低电量阈值应在 5% 到 100% 之间");
+        }
+        self.cmd(0x07, 0x01, &[((*p as u32 * 255 + 50) / 100) as u8])?;
+        check("低电量阈值", self.low_battery()?, p)
+    }
+    fn leds(&mut self) -> Result<[u8; 3]> {
+        let a = self.receiver(0x07, 0x95, &[0; 3])?;
+        Ok([a[0], a[1], a[2]])
+    }
+    fn set_leds(&mut self, l: &[u8; 3]) -> Result<()> {
+        if l.iter().any(|&m| m > 4) {
+            return invalid("接收器灯模式超出范围");
+        }
+        self.receiver(0x07, 0x15, l)?;
+        check("接收器指示灯", self.leds()?, l)
+    }
+
+    // ---- 角度、动态灵敏度、曲线 ----
+
+    fn angle(&mut self) -> Result<i8> {
+        let a = self.cmd(0x0B, 0x94, &[0; 3])?;
+        Ok(if a[1] != 0 { a[2] as i8 } else { 0 })
+    }
+    fn set_angle(&mut self, deg: &i8) -> Result<()> {
+        if !(-44..=44).contains(deg) {
+            return invalid("旋转角度应在 ±44° 之内");
+        }
+        self.cmd(0x0B, 0x14, &[1, (*deg != 0) as u8, *deg as u8])?;
+        check("旋转角度", self.angle()?, deg)
+    }
+    fn dynamic(&mut self) -> Result<Dynamic> {
+        let enabled = self.cmd(0x0B, 0x90, &[0; 2])?[1] != 0;
+        let mode = self.cmd(0x0B, 0x91, &[0; 2])?[1];
+        if mode > 3 {
+            return Err(Error::Mismatch("动态灵敏度"));
+        }
+        let mut thresholds = [0; 4];
+        for (m, t) in thresholds.iter_mut().enumerate() {
+            *t = self.cmd(0x0B, 0x92, &[0, m as u8, 0])?[2];
+        }
+        Ok(Dynamic { enabled, mode, thresholds })
+    }
+    fn set_dynamic(&mut self, d: &Dynamic) -> Result<()> {
+        if d.mode > 3 || d.thresholds.iter().any(|&t| t > 250) {
+            return invalid("动态灵敏度参数超出范围");
+        }
+        self.cmd(0x0B, 0x10, &[1, d.enabled as u8])?;
+        self.cmd(0x0B, 0x11, &[1, d.mode])?;
+        // 阈值的 selector 1 只写存储、0 只写运行态，两条都要发
+        for (m, &t) in d.thresholds.iter().enumerate() {
+            self.cmd(0x0B, 0x12, &[1, m as u8, t])?;
+            self.cmd(0x0B, 0x12, &[0, m as u8, t])?;
+        }
+        check("动态灵敏度", self.dynamic()?, d)
+    }
+    fn curve(&mut self) -> Result<Vec<f32>> {
+        let mut out = vec![];
+        for start in (0..CURVE_POINTS).step_by(16) {
+            let n = 16.min(CURVE_POINTS - start);
+            let a = self.send(0x0B, 0x93, 5 + 4 * n as u8, &[0, 3, CURVE_POINTS as u8, start as u8, n as u8])?;
+            out.extend(a[5..5 + 4 * n].chunks(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())));
+        }
+        if curve_ok(&out) { Ok(out) } else { Err(Error::Mismatch("自定义曲线")) }
+    }
+    fn set_curve(&mut self, points: &Vec<f32>) -> Result<()> {
+        if !curve_ok(points) {
+            return invalid("自定义曲线必须是 250 个 0.10 到 5.00 之间的值");
+        }
+        let mode = self.cmd(0x0B, 0x91, &[0; 2])?[1];
+        let sent = self.upload_curve(points);
+        // 无论成败都切回原模式：传到一半的曲线会让固件一直等下去
+        if mode != 3 || sent.is_err() {
+            self.cmd(0x0B, 0x11, &[0, mode])?;
+        }
+        sent
+    }
+    fn upload_curve(&mut self, points: &Vec<f32>) -> Result<()> {
+        // 0B:11 会把固件的分片序号归零；之后分片必须严格按顺序发
+        self.cmd(0x0B, 0x11, &[0, 3])?;
+        for (i, chunk) in points.chunks(16).enumerate() {
+            let mut a = vec![1, 3, CURVE_POINTS as u8, i as u8 * 16, chunk.len() as u8];
+            a.extend(chunk.iter().flat_map(|v| v.to_le_bytes()));
+            self.cmd(0x0B, 0x13, &a)?;
+        }
+        check("自定义曲线", self.curve()?, points)
+    }
+
+    // ---- 按键 ----
+
+    fn record(&mut self, id: u8) -> Result<Record> {
+        // 固件按 ID 查表没有边界检查，ID 只能取自 BUTTON_IDS
+        let a = self.send(0x02, 0x8C, 80, &[1, id, 0])?;
+        Ok(a[3..10].try_into().unwrap())
+    }
+    fn buttons(&mut self) -> Result<[Record; 8]> {
+        let a = self.send(0x02, 0x84, 80, &[])?;
+        if a[0] != 8 || a[1..9] != BUTTON_IDS {
+            return Err(Error::Mismatch("按键表"));
+        }
+        let mut out = [[0; 7]; 8];
+        for (r, id) in out.iter_mut().zip(BUTTON_IDS) {
+            *r = self.record(id)?;
+        }
+        Ok(out)
+    }
+    fn set_buttons(&mut self, want: &[Record; 8]) -> Result<()> {
+        if !want[..EDITABLE_BUTTONS].iter().any(is_left_click) {
+            return invalid("至少要保留一个左键");
+        }
+        let now = self.buttons()?;
+        if now[EDITABLE_BUTTONS..] != want[EDITABLE_BUTTONS..] {
+            return invalid("滚轮不支持改键");
+        }
+        let mut changed: Vec<usize> = (0..EDITABLE_BUTTONS).filter(|&i| now[i] != want[i]).collect();
+        if !changed.iter().all(|&i| record_ok(&want[i])) {
+            return invalid("按键动作无效");
+        }
+        // 先写会变成左键的，保证任何时刻断开都还有左键可用
+        changed.sort_by_key(|&i| !is_left_click(&want[i]));
+        for i in changed {
+            let id = BUTTON_IDS[i];
+            let mut put = |r: &Record| -> Result<()> {
+                self.cmd(0x02, 0x0C, &[&[1, id, 0], &r[..]].concat())?;
+                check("按键", self.record(id)?, r)
+            };
+            if let Err(e) = put(&want[i]) {
+                let _ = put(&now[i]);
+                return Err(e);
+            }
+        }
+        Ok(())
+    }
+
+    // ---- 固件补丁 0B:86 ----
+
+    fn hook(&mut self, args: &[u8]) -> Result<Args> {
+        let a = self.cmd(0x0B, 0x86, args)?;
+        if a[0] == ACK { Ok(a) } else { Err(Error::Status(5)) }
+    }
+    fn slot(&mut self) -> Result<Slot> {
+        let a = self.hook(&[op::LOAD, 0, 0, 0, 0, 0, 0])?;
+        let [magic, flags, deadzone, land_a, land_b, fps] = a[1..7].try_into().unwrap();
+        let s = Slot { magic, flags, deadzone, land_a, land_b, fps, reserved: [0; 2] };
+        Ok(if s.active() { s } else { Slot::EMPTY }) // 没有标记的残留字节不算设置
+    }
+    fn set_slot(&mut self, s: &Slot) -> Result<()> {
+        if !s.active() {
+            return self.clear_slot();
+        }
+        self.hook(&[op::STORE, s.flags, s.deadzone, s.land_a, s.land_b, s.fps])?;
+        check("传感器设置", self.slot()?, s)
+    }
+    /// 救援：把高级传感器设置清回原厂。
+    pub fn clear_slot(&mut self) -> Result<()> {
+        self.hook(&[op::STORE, flag::CLEAR])?;
+        check("传感器设置", self.slot()?.active(), &false)
+    }
+    pub fn sensor_mode(&mut self) -> Result<[u8; 5]> {
+        let mut out = [0; 5];
+        for (v, (bank, reg)) in out.iter_mut().zip(SYNC_REGS) {
+            *v = self.hook(&[op::READ, bank, reg, 0])?[3];
+        }
+        Ok(out)
+    }
+}
+
+fn percent(raw: u8) -> u8 {
+    ((raw as u32 * 100 + 127) / 255) as u8
+}
+pub fn curve_ok(p: &[f32]) -> bool {
+    p.len() == CURVE_POINTS && p.iter().all(|v| (0.10..=5.00).contains(v))
+}
+fn check<T: PartialEq>(what: &'static str, got: T, want: &T) -> Result<()> {
+    if got == *want { Ok(()) } else { Err(Error::Mismatch(what)) }
+}
