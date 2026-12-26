@@ -261,6 +261,8 @@ mod slot_serde {
 pub struct Info {
     pub wired: bool,
     pub version: [u8; 3],
+    /// 雷蛇的外观编号：0 黑 128 白 129 碳纤维 130 电竞绿 131 Faker 132 紫 133 宝可梦像素
+    pub edition: Option<u8>,
     pub receiver: Option<[u8; 3]>,
     pub battery: Option<u8>,
     pub charging: Option<bool>,
@@ -322,6 +324,7 @@ impl Mouse<'_> {
         Ok(Info {
             wired: self.0.wired(),
             version: [v[0], v[1], v[2]],
+            edition: self.cmd(0x00, 0x86, &[0; 3]).ok().map(|a| a[1]),
             receiver: self.receiver(0x00, 0x93, &[0; 8]).ok().map(|a| [a[0], a[1], a[2]]),
             battery: self.cmd(0x07, 0x80, &[0; 2]).ok().map(|a| percent(a[1])),
             charging: self.cmd(0x07, 0x84, &[0; 2]).ok().map(|a| a[1] != 0),

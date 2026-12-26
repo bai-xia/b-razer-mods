@@ -747,7 +747,7 @@ export component Line inherits HorizontalLayout {
 }
 
 export component Rule inherits Rectangle {
-    height: 1px;
+    height: round(1px / 1phx) * 1phx;      // 凑整到物理像素，125% 缩放下几条线才一样粗
     background: T.line;
 }
 

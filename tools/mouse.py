@@ -1,18 +1,20 @@
 """离线渲染 Viper V4 Pro 的产品图：按外形尺寸建高度场，再打光。
 用法：python tools/mouse.py panel/ui/img [top-white under-black …]，需要 numpy、scipy、pillow。
+联名款只画机身，上面的图案有版权，由面板从官网下载（见 panel/src/art.rs）。
 单位都是毫米。俯视图 x 以中线为 0、向右，y 从主键前端往后。"""
 import os
 import sys
 from pathlib import Path
+from typing import NamedTuple
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
-from scipy.interpolate import PchipInterpolator, splev, splprep
+from scipy.interpolate import CubicSpline, PchipInterpolator, splev, splprep
 from scipy.ndimage import distance_transform_edt, gaussian_filter, map_coordinates
+from scipy.spatial import cKDTree
 
 OUT, SUPER = 6, int(os.environ.get('SUPER', 3))           # 成图每毫米像素数；超采样倍数
 K = OUT * SUPER
 PAD = 12                    # 四周留给阴影的毫米数
-WHITE, BLACK = 'white', 'black'
 
 
 def spline(points, n=600, closed=False):
@@ -88,6 +90,11 @@ class View:
         n = np.stack([-gx, -gy, np.ones_like(z)], -1)
         return n / np.linalg.norm(n, axis=-1, keepdims=True)
 
+    def outline(self, solid, power=1, width=.45):
+        """黑色机身贴着外沿打一圈窄光，放在深色界面上才看得清轮廓"""
+        d = distance_transform_edt(solid) / K
+        self.rgb += (.075 * np.exp(-(d / width) ** 2) + .012 * np.exp(-d / 1.8))[..., None] * COOL.astype(np.float32) * power
+
     def save(self, path, solid, drop=1.3, blur=3.2, dark=.42):
         """加上投影，缩小成带透明通道的图"""
         s = gaussian_filter(np.roll(solid.astype(np.float32), round(drop * K), 0), blur * K) * dark
@@ -127,23 +134,72 @@ def bevel(d, r):
     return r - np.sqrt(np.maximum(r * r - (r - np.minimum(d, r)) ** 2, 0))
 
 
-def shell(n, finish, up=(-.30, -.52)):
+def shell(n, paint, up=(-.30, -.52)):
     """外壳：漫反射加几盏大柔光箱。`up` 是主光在画面里的方向。"""
     lx, ly = up
     key = n @ unit(lx, ly, .95).astype(np.float32)
     rim = lambda x, y, z, e: np.maximum(n @ unit(x, y, z + 1).astype(np.float32), 0) ** e
-    if finish == WHITE:
+    if paint.lights:
+        light = np.full(n.shape[:2], paint.lights[0], np.float32)
+        for power, at, sharp in paint.lights[1:]:
+            light += power * np.maximum(n @ unit(*at).astype(np.float32), 0) ** sharp
+        speck = np.random.default_rng(2).normal(0, 1, light.shape).astype(np.float32)
+        light *= 1 + paint.grain * gaussian_filter(speck, .07 * K) * .07 * K * 3.5    # 漆里的金属粉
+        return light[..., None] * paint.color
+    if paint is not BLACK:
         base = .34 + .60 * np.clip(key * .5 + .5, 0, 1) ** 1.7
         glow = .16 * rim(lx, ly, .8, 26) + .05 * rim(-lx * 2.6, ly, .35, 18)
-        tint = np.array([.965, .975, 1.0])
-        return (base * .93 + glow)[..., None] * tint
+        return base[..., None] * paint.color + glow[..., None] * paint.gloss
     base = .0065 + .017 * np.clip(key * .5 + .5, 0, 1) ** 2
     glow = .060 * rim(lx * 1.5, ly * 1.3, .72, 30) + .030 * rim(-lx * 3.4, ly * .6, .30, 26) + .012 * rim(0, .9, .35, 20)
     return (base + glow)[..., None] * np.array([.96, .98, 1.06])
 
 
+class Paint(NamedTuple):
+    color: np.ndarray
+    gloss: np.ndarray
+    lights: tuple = ()                  # 环境光，后面每盏灯是（强度，方向，集中程度）；照着实物照片量的
+    grain: float = 0                    # 金属颗粒有多明显
+
+
+def pair(power, at, sharp):
+    """左右对称的一对灯"""
+    return [(power, (s * at[0], *at[1:]), sharp) for s in (-1, 1)]
+
+
+COOL = np.array([.965, .975, 1.0])
+BLACK = Paint(COOL * 0, COOL * 0)       # 黑色另有一套打光，见 shell
+WHITE = Paint(COOL * .93, COOL)
+GREEN = Paint(np.array([.002, 1, .002]), COOL * 0, (.109, (.253, (.10, -.22, .97), 59), (.648, (-.23, -.35, .91), 20.6)))
+PURPLE = Paint(np.array([1.9, .62, 2.15]), COOL * 0, (.0078, *pair(.24, (.31, -.31, .90), 80), (.880, (0, -.60, .80), 78.6), (.021, (0, .03, 1), 14.6)), .06)
+GOLD = Paint(lin('CDA768'), lin('FFE9BE'))
+SILVER = Paint(COOL, COOL * 0, (.082, *pair(1.585, (.33, -.32, .89), 72), (.379, (0, -.49, .87), 32.5), *pair(.173, (.55, .05, .83), 15.5)), .03)
+
+STEEL = Paint(lin('B4B5B6'), COOL)               # 银色款的底板没有金属漆
+INK = Paint(np.array([.86, 1, 1.32]), COOL * 0, (.004, *pair(.034, (.90, -.20, .40), 10), (.021, (0, -.30, .95), 20)), .03)     # 碳纤维款上的塑料件，黑里带蓝
+
+
+class Finish(NamedTuple):
+    body: Paint
+    side: Paint                         # 侧键
+    base: Paint                         # 底板
+    logo: tuple = None                  # 尾部标志的颜色和浓度，联名款没有
+    led: np.ndarray = lin('F4F6FA')
+    wheel: tuple = (1, COOL * .08)            # 滚轮胎面的亮度倍数、两侧亮边的颜色、高光的位置和宽窄、齿纹对比度
+    cloth: bool = False                 # 碳纤维布纹
+
+
 LED = lin('2BE51E')
-PTFE = {WHITE: lin('C9CBD0'), BLACK: lin('8E9197')}
+FINISHES = {
+    'black': Finish(BLACK, BLACK, BLACK, ('6B6F76', .80), LED),
+    'white': Finish(WHITE, WHITE, WHITE, ('26282B', .88), LED, wheel=(1, COOL)),
+    'carbon': Finish(INK, INK, BLACK, ('9DAAB5', .9), np.array([-.017, .68, -.017]),               # 负数抵掉画灯时加的底光，灯才是纯绿
+                     (1.6 * np.array([.90, 1, 1.12]), lin('5A626D'), (-.78, .58), 10), True),
+    'green': Finish(GREEN, BLACK, BLACK, ('021A04', .95)),
+    'faker': Finish(WHITE, GOLD, WHITE, wheel=(14, GOLD.color * 1.6)),
+    'purple': Finish(PURPLE, BLACK, BLACK, ('0B0510', .95)),
+    'pixel': Finish(SILVER, SILVER, STEEL, wheel=(6, COOL)),
+}
 
 # ---- 俯视图 ----
 MM = 940 / 127.1
@@ -163,7 +219,9 @@ RIM = np.vstack([spline(RIM[:4], 40), spline(RIM[3:], 500)[1:]])
 half = PchipInterpolator(*np.array(sorted({round(y, 4): x for x, y in RIM[:-1]}.items())).T, extrapolate=True)
 CROWN = PchipInterpolator([-14, 0, 6, 15.6, 32.6, 49.7, 60.7, 69, 83.7, 100.7, 112, 120, 125, 127.1, 140],
                           [5, 15, 18.2, 22.8, 32.2, 37.8, 39.6, 39.9, 38.0, 30.2, 21.4, 13.0, 6.6, 2.0, -20])
-SENSOR = 57.7
+# 另一套曲面起伏，和各款的 lights 一起对着实物照片拟合，只用来打光；黑白两款用上面那套
+CREST = CubicSpline([-14, 4, 18, 34, 50, 62, 76, 92, 108, 120, 132], [-6.43, -1.46, 3.05, 8.15, 12.29, 14.98, 17.23, 18.24, 17.75, 15.05, 8.5], bc_type='natural')
+SENSOR = 62.2
 SIDE = [  # 俯视图左侧露出的两个侧键，前一个在先；最后一个数是圆角
     [(483, 388, 1), (475, 388, 7), (468, 402, 12), (468.3, 460, 60), (469.4, 509, 6), (473, 515.5, 3), (483.5, 515.5, 2), (483.5, 460, 60)],
     [(483.5, 535, 1), (473, 534.5, 5), (467.3, 547, 10), (465.4, 600, 80), (465.6, 646, 14), (486, 670.5, 3), (487.5, 668, 2), (485, 600, 80)],
@@ -212,10 +270,11 @@ def plate(grow=0.):
     return poly
 
 
-def top(finish, out):
+def top(name, out):
+    f = FINISHES[name]
     v = View(-32.5, 32.5, 0, 127.1)
     x, y = v.x, v.y
-    dark = lin('08090A') if finish == BLACK else lin('17181A')
+    dark = lin('08090A' if f.body is BLACK else '04060B' if f.cloth else '17181A')
     body = v.mask(mirror(RIM))
     right = v.mask(plate())
     left = right[:, ::-1]
@@ -229,146 +288,237 @@ def top(finish, out):
     # 高度场：纵向是侧面轮廓，横向是越靠边越陡的圆拱
     w = np.maximum(half(np.clip(y, 8.3, 126.9)), .5)
     u = np.abs(x) / w
-    z = CROWN(y) * (1 - np.minimum(u, 1.02) ** 3.0 * .93).clip(.004) ** .62
+    fitted = f.body.lights
+    crown = CREST(y) if fitted else CROWN(y)
+    if fitted:
+        z = crown * (1 - np.minimum(np.hypot(u, .1), 1.02) ** 1.397 * .873).clip(.004) ** .326
+        ax = np.hypot(x, 2)
+        flat = crown * (1 - (ax / 38.6) ** 1.796).clip(.01) ** .53 - 3.085 * np.exp(-((ax - 21.25) / 16.2) ** 2) * np.logaddexp(0, 6 * (1 - y / 48.2)) / 6
+    else:                                      # 主键比机身平一些，前半段有一道浅指槽
+        z = crown * (1 - np.minimum(u, 1.02) ** 3.0 * .93).clip(.004) ** .62
+        flat = crown * (1 - (np.abs(x) / 37) ** 2.6).clip(.01) ** .8
+        flat -= .75 * np.exp(-((np.abs(x) - 15.5) / 7.5) ** 2) * np.clip(1 - y / 62, 0, 1)
     z = gaussian_filter(z.astype(np.float32), .5 * K)
 
     v.put(solid, dark)
     # 机身，主键外面露出一条缝
     gap = distance_transform_edt(~buttons) / K
-    hull = body & (gap > np.where(y > 58, .30, .42)) & ~((np.abs(x) < 4.9) & (y < 36)) & ~((y < 60) & (np.abs(x) < 25))
+    hull = body & (gap > (.42 if f.cloth else np.interp(y, (50, 60), (.42, .30)))) & ~((np.abs(x) < 4.9) & (y < 60))    # 中缝和滚轮槽里没有机身
     d = depth(hull)
-    n = v.normal(z - bevel(d, .45) * (gap < 2))
-    light = shell(n, finish) * (1 - .34 * np.exp(-gap / .55) * (gap < 6))[..., None]
+    n = v.normal(z - bevel(d, .45) * ((gap < 2) & (not f.cloth)))
+    if f.cloth:                                # 主键外侧的窄条往下弯，中间有一道顺着缝走的亮线
+        side = .28 + .15 * np.abs(gap - np.interp(y, (12, 50), (2.5, .9)))
+        n[..., 0] += (np.sign(x) * side * n[..., 2] - n[..., 0]) * np.clip((60 - y) / 14, 0, 1)
+    skin = (lambda n: weave(n, x, y)) if f.cloth else (lambda n: shell(n, f.body))
+    light = skin(n) * (1 - .34 * np.exp(-gap / .55) * (gap < 6))[..., None]
     edge = depth(body | sides[0] | sides[1])
     light *= (.72 + .28 * np.clip(edge / 1.6, 0, 1))[..., None]
+    if f.cloth:                                # 缝的外沿有一道细亮边
+        light += .06 * np.exp(-((gap - .65) / .14) ** 2)[..., None] * f.body.color
     v.put(hull, light)
     for s in sides:                            # 侧键，和机身之间留一条缝
         v.put((distance_transform_edt(~s) / K < .26) & body, dark)
         zz = 1.5 * np.sqrt(np.clip(depth(s) / 1.2, 0, 1)) + .55 * x
-        v.put(s, shell(v.normal(zz), finish) * .96)
-    # 主键：比机身平一些，前半段有一道浅指槽
-    flat = CROWN(y) * (1 - (np.abs(x) / 37) ** 2.6).clip(.01) ** .8
-    flat -= .75 * np.exp(-((np.abs(x) - 15.5) / 7.5) ** 2) * np.clip(1 - y / 62, 0, 1)
+        v.put(s, shell(v.normal(zz, .5 if f.side.lights else .12), f.side) * .96)
     for m in (left, right):
         d = depth(m)
-        n = v.normal(flat - bevel(d, .55))
+        n = v.normal(flat - bevel(d, .08 if fitted else .55))
         near = np.exp(-np.clip(np.abs(x) - 4.8, 0, 9) / 2.2) * np.clip((y - 8) / 14, 0, 1) * np.clip((40 - y) / 6, 0, 1)
-        v.put(m, shell(n, finish) * (1 - .13 * near)[..., None])
+        shade = 1 - .13 * near
+        if f.cloth:                            # 主键外沿往下弯，缝看着更宽
+            shade *= np.clip((distance_transform_edt(~hull) / K - .6) / .25, 0, 1)
+        v.put(m, skin(n) * shade[..., None])
     # 滚轮槽
     v.put(slot & ~buttons, lin('050506'))
-    v.put(nose, shell(v.normal(CROWN(y) * .62 - bevel(depth(nose), .5)), finish) * .93)
-    wheel(v, 205, 339.5)
+    if f.cloth:
+        v.put(slot & ~buttons & (y < 15.4), lin('181B20'))
+        lip = np.exp(-((distance_transform_edt(~slot) / K - .4) / .3) ** 2) * np.clip((y - 33) / 3, 0, 1) * buttons
+        v.put(lip * .7, lin('4A505A'))
+    v.put(nose, shell(v.normal(crown * .62 - bevel(depth(nose), .5)), f.body) * .93)
+    wheel(v, 205, 339.5, *f.wheel)
     led = v.mask(rounded([(*p2(a, b), 3 / MM) for a, b in [(686, 144.3), (709, 144.3), (709, 151.3), (686, 151.3)]]))
     halo = gaussian_filter(led.astype(np.float32), .9 * K) * nose
-    v.rgb += (halo * .55)[..., None] * LED
-    v.put(led, LED * 1.15 + .02)
-    # 标志
-    logo = [chaikin([p2(600 + a / 6, 790 + b / 6) for a, b in s]) for s in SNAKES]
-    ink = gaussian_filter(v.stroke(logo, .27), .05 * K)
-    v.put(ink * (.88 if finish == WHITE else .80), lin('26282B') if finish == WHITE else lin('6B6F76'))
+    v.rgb += (halo * (.55 if f.led is LED else .2))[..., None] * f.led
+    v.put(led, f.led * 1.15 + .02)
+    if f.logo:
+        logo = [chaikin([p2(600 + a / 6, 790 + b / 6) for a, b in s]) for s in SNAKES]
+        ink = gaussian_filter(v.stroke(logo, .27), .05 * K)
+        shine = np.exp(-((x - 4) / 9) ** 2 - ((y - 100.5) / 8) ** 2)[..., None] if f.cloth else 1     # 碳纤维款的标志右上亮、左下暗
+        v.put(ink * f.logo[1], lin(f.logo[0]) * shine)
+    if f.body is BLACK:
+        v.outline(solid)
+    elif f.cloth:
+        v.outline(solid, .4 * f.body.color, .25)
     v.a = solid.astype(np.float32)
-    v.save(out / f'top-{finish}.png', solid)
-    if finish == WHITE:                        # 每个键的形状，界面上用来着色
+    v.save(out / f'top-{name}.png', solid)
+    if name == 'white':                            # 每个键的形状，界面上用来着色
         keys = {'left': left, 'right': right, 'wheel': slot & ~buttons & (y > 16), 'front': sides[0], 'back': sides[1]}
         for name, m in keys.items():
             stencil(v, m, out / f'key-{name}.png')
+        near = distance_transform_edt(~(sides[0] | sides[1])) / K
+        rim = np.where(y > 107.4, .8, .3)          # 尾端两角没有图案，多让一点，免得把产品图的金色背景带进来
+        stencil(v, buttons | hull & (y > 60.2) & (near > .26) & (edge > rim), out / 'print.png')    # 联名款的图案能印到的地方
 
 
-def under(finish, out):
+FRONT = [  # 底板前缘的右半边，照实物照片量的；最后一个数是圆角，很大的只是把折线抹顺
+    (0, 12.45, 0), (4.5, 12.7, 60), (8.95, 13.45, .3), (8.95, 8.2, .8), (12.5, 8.75, 60), (15, 9.5, 60), (17.5, 10.4, 60), (20, 11.45, 60), (22.5, 12.7, 60),
+    (25, 14.05, 60), (27.5, 15.7, 60), (30.6, 17.55, .6)]
+FOOT = [  # 前脚贴的右半边
+    (0, 14.05, 0), (4.5, 14.3, 60), (9.0, 15.55, 1.15), (10.7, 12.05, 60), (12.1, 10.7, 60), (14.4, 10.8, 60), (17.5, 12.0, 60), (21.5, 13.95, 60), (25.6, 16.35, 4.5),
+    (26.45, 21.95, 60), (25.5, 39.2, 6), (0, 39.2, 0)]
+HEEL = [(21.3, 99.05), (23.7, 99.5), (25.3, 100.9), (26.2, 103.6), (25.9, 107.2), (24.3, 111.2), (21.4, 115.2), (17, 119.1), (11.5, 122.2), (5.8, 124.1), (1.5, 124.6)]     # 后脚贴
+FLAT = [(28.3, 6), (28.1, 14.5), (27.8, 22), (27.2, 32), (26.3, 45), (26.0, 53), (26.4, 63), (27.6, 75), (28.9, 86), (29.2, 94), (28.4, 101.5), (26.5, 107.5),
+        (23.5, 113.8), (18.8, 118.8), (12.4, 122.8), (6.4, 125.0), (2, 125.6)]     # 底板中间平的部分，外面是斜边
+
+
+def under(name, out):
+    f = FINISHES[name]
     v = View(-32.5, 32.5, 0, 127.1)
     x, y = v.x, v.y
-    dark = lin('060708') if finish == BLACK else lin('3A3C41')
-    line = lin('050506') if finish == BLACK else lin('8C9097')
+    black = f.base is BLACK
+    dark = lin('3A3C41' if f.body is WHITE else '060708')
+    line = lin('050506') if black else lin('A3A6AC')
     body = v.mask(mirror(RIM))
     right = v.mask(plate())
     buttons = right | right[:, ::-1]
     sides = [v.mask(rounded([(*p2(a, b), r / MM) for a, b, r in s]) * [-1, 1]) for s in SIDE]   # 翻过来看，侧键在右边
-    nose = v.mask(rounded([(-3.9, 3.2, .5), (0, 2.9, 8), (3.9, 3.2, .5), (3.9, 16, 0), (-3.9, 16, 0)]))
-    solid = body | buttons | sides[0] | sides[1] | nose
+    nose = v.mask(rounded([(-3.9, 3.2, .5), (0, 2.9, 8), (3.9, 3.2, .5), (3.9, 14, 0), (-3.9, 14, 0)]), mirror([(0, 6), (5.4, 6), (7.6, 14), (0, 14)]))
+    lip = v.mask(mirror(rounded([(0, 7.8, 0), (4.5, 8.1, 9), (6.6, 9.5, .4), (4.7, 10.1, 3), (0, 9.8, 0)])))
+    solid = body | buttons | sides[0] | sides[1] | nose | lip
     v.put(solid, dark)
     for s in sides:
         d = depth(s)
-        v.put(s, shell(v.normal(1.6 * np.sqrt(np.clip(d / 1.1, 0, 1)) - .35 * x), finish) * .8)
-    # 主键在前端露出一条唇，后面是往回收的斜面
-    v.put(buttons, shell(v.normal(-bevel(depth(buttons), .5)), finish) * .78)
-    wall = v.mask(mirror(rounded([(5.0, 1.5, .4), (27.6, 9.3, .6), (28.2, 24, 0), (0, 24, 0), (0, 3.4, 0), (5.0, 3.4, 0)])))
+        v.put(s, shell(v.normal(1.6 * np.sqrt(np.clip(d / 1.1, 0, 1)) - .35 * x), f.side) * .8)
+    # 主键在前端露出一条唇，后面是往回收的斜面，中间的缺口两侧也是斜面
+    v.put(buttons, shell(v.normal(-bevel(depth(buttons), .5)), f.body) * .78)
+    wall = v.mask(mirror([(4.9, 1.4), (27.3, 9.2), (28, 7.5), (33, 7.5), (33, 26), (8.95, 26), (8.95, 8.9)]))
     v.put((distance_transform_edt(~wall) / K < .28) & solid, dark)
-    v.put(wall & solid, shell(v.normal((-.6 * y).astype(np.float32)), finish) * .80)
-    v.put(nose & (y < 12), dark)
-    v.put(nose & (y < 12) & (np.abs(x) < 3.6), shell(v.normal(-bevel(depth(nose), .6)), finish) * .84)
+    v.put(wall & solid, shell(v.normal((-.6 * y).astype(np.float32)), f.body) * .55)
+    cheek = v.mask(mirror([(4.9, 1.4), (8.95, 8.9), (8.95, 14), (4.9, 14)])) & solid
+    v.put(cheek, shell(v.normal(.6 * np.abs(x)), f.body) * .45)
+    v.put(nose, dark)
+    d = depth(nose)
+    v.put((d > .3) & (y < 7.5), shell(v.normal(-bevel(d, .9)), f.body) * .45)
+    v.put(lip, shell(v.normal(-bevel(depth(lip), .9)), f.body) * .84)
     # 底板：最外一圈是机身，往里一道缝，再是斜边和平面
-    ring = RIM[RIM[:, 1] > 26]
-    ring = np.column_stack([ring[:, 0] * (1 - .9 / 32), np.where(ring[:, 1] > 90, 90 + (ring[:, 1] - 90) * (1 - .9 / 37), ring[:, 1])])
-    front = rounded([(0, 11.6, 0), (8.8, 11.6, 1.2), (10.4, 7.0, 1.6), (28.7, 14.6, 2.6), (*ring[0], 0)])
-    outer = v.mask(mirror(np.vstack([front, ring])))
-    v.put(body & ~outer & ~wall & ~nose, shell(v.normal(-bevel(depth(body), 2.2)), finish) * .86)
+    ring = RIM[RIM[:, 1] > 17.6]
+    ring = np.column_stack([ring[:, 0] * (1 - .6 / 32), np.where(ring[:, 1] > 90, 90 + (ring[:, 1] - 90) * (1 - .6 / 37), ring[:, 1])])
+    outer = v.mask(mirror(np.vstack([rounded([*FRONT, (*ring[0], 0)]), ring])))
+    v.put(body & ~outer & (y > 17.4), shell(v.normal(-bevel(depth(body), 2.2)), f.body) * .86)
     d = depth(outer)
-    v.put(outer, dark if finish == BLACK else line)
-    plate_ = d > .16
-    slope = np.clip(d - .16, 0, 3.4)
-    v.put(plate_, shell(v.normal((slope * .55 - .55 * np.clip(slope - 2.9, 0, 1) ** 2).astype(np.float32), .25), finish) * (1.0 - .12 * y / 127)[..., None])
-    # 充电口
-    port = v.mask(rounded([(-6.0, 7.4, 1.3), (6.0, 7.4, 1.3), (6.0, 11.3, 1.0), (-6.0, 11.3, 1.0)])) & ~outer
-    v.put(port, dark)
+    v.put(outer, dark if black else line)
+    flat = spline(mirror(FLAT), 9000)
+    m = (d > 0) & ~v.mask(flat)
+    slope = np.zeros_like(d)
+    slope[m] = cKDTree(flat).query(np.stack([x[m], y[m]], 1))[0]      # 直接量到折线的距离，免得斜边上出横纹
+    shade = (1 - .12 * y / 127) * (1 - (0 if black else .12) * np.clip(slope / .3, 0, 1))
+    v.put(d > .16, shell(v.normal(-.5 * slope - bevel(d, .9), .1), f.base) * shade[..., None])
     # 脚贴：比底板高出一点
-    front = v.mask(mirror(rounded([(0, 13.2, 0), (7.4, 13.2, 1.4), (11.6, 9.4, 2.4), (24.4, 16.6, 4.5), (24.4, 36, 4.2), (0, 36, 0)])))
-    arc = [(a, 95.4 + 27 * np.sqrt(max(1 - (a / 27.6) ** 2.15, 0))) for a in np.linspace(0, 26.6, 60)]
-    rear = v.mask(mirror(np.vstack([arc, rounded([(*arc[-1], 0), (26.4, 95.4, 4.2), (0, 95.0, 0)])])))
     far = np.hypot(x, y - SENSOR)
-    disc = (far < 7.4) & (far > 4.1)
-    for m in (front, rear, disc):
+    for m in (v.mask(mirror(rounded(FOOT))), v.mask(spline(mirror(HEEL))), (far < 7.5) & (far > 4.3)):
         rim = distance_transform_edt(~m) / K
-        v.put(np.exp(-(rim / .34) ** 4) * ~m, line * .8)
-        d = depth(m)
-        n = v.normal(-bevel(d, .5), .1)
-        v.put(m, (PTFE[finish] * (.90 + .10 * n[..., 1:2] * -1 + .10 * (1 - y / 127)[..., None])))
-    # 传感器窗口
-    v.put(far < 3.95, shell(v.normal(-bevel(np.maximum(3.95 - far, 0), .7)), finish) * .86)
-    lens = v.mask(rounded([(-2.2, 55.2, 2.1), (2.2, 55.2, 2.1), (2.2, 60.2, .4), (-2.2, 60.2, .4)]))
-    v.put(lens, lin('0A0B0D'))
-    v.put(np.exp(-((x + .1) ** 2 + (y - 57.5) ** 2) / 1.7) * .55 * lens, lin('4C525C'))
-    v.put(np.exp(-((x + .6) ** 2 + (y - 56.9) ** 2) / .10) * .9 * lens, lin('C6CCD6'))
-    # 电源/DPI 键
-    pill = lambda g: v.mask(rounded([(a * (2.4 + g) + DPI_KEY[0], b * (3.1 + g) + DPI_KEY[1], 2.0 + g) for a, b in ((-1, -1), (1, -1), (1, 1), (-1, 1))]))
-    well, cap = pill(.55), pill(0)
-    v.put(well, dark if finish == BLACK else lin('9A9DA3'))
-    hatch = .12 * np.maximum(np.sin((x - y) * 7), 0)
-    v.put(cap, shell(v.normal(-bevel(depth(cap), .9) + hatch, .06), finish) * .97)
+        v.put(np.exp(-(rim / .24) ** 4) * ~m, line)
+        n = v.normal(-bevel(depth(m), .5), .1)
+        v.put(m, (lin('C0C2C6' if f.base is WHITE else 'C9CBD0') * (.90 + .10 * n[..., 1:2] * -1 + .10 * (1 - y / 127)[..., None])))
+    # 传感器窗口：上半是镜头，下半是一块深色的盖子
+    v.put(far < 4.15, shell(v.normal(-bevel(np.maximum(4.15 - far, 0), .4)), f.base) * .94)
+    lens = v.mask(rounded([(a, b + SENSOR, r) for a, b, r in ((-2.08, -3.05, 2.08), (2.08, -3.05, 2.08), (2.08, 2.4, .15), (-2.08, 2.4, .15))]))
+    v.put(lens, lin('363B45' if black else '24272D'))
+    eye = np.hypot(x, y - SENSOR + 1.2)
+    v.put(lens & (eye < 1.25), lin('4A4F59'))
+    v.put(lens & (eye < 1.1), lin('08090B'))
+    v.put(np.exp(-((x - .4) ** 2 + (y - SENSOR + 1.5) ** 2) / .08) * .7, lin('A9B1BD'))
+    v.put(lens & (y > SENSOR - .1), lin('0C0D12'))
+    # 电源/DPI 键，外面一圈浅槽
+    pill = lambda g: v.mask(rounded([(a * (2.33 + g) + DPI_KEY[0], b * (3.12 + g) + DPI_KEY[1], 2.2 + g) for a, b in ((-1, -1), (1, -1), (1, 1), (-1, 1))]))
+    well, cap = pill(1.15), pill(0)
+    dish = shell(v.normal(-.15 * np.minimum(depth(well), 1.1), .2), f.base) * (.5 if black else .8)
+    v.put(gaussian_filter(well.astype(np.float32), .12 * K), dish)
+    v.put(pill(.12), dark if black else line * .6)
+    mesh = (1.9 if black else .97) * (1 + (.35 if black else .035) * np.cos(x * 6.5) * np.cos(y * 6.5))      # 键面上的菱形网纹
+    v.put(cap, shell(v.normal(-bevel(depth(cap), .9)), f.base) * mesh[..., None])
     # 字
-    ink = lin('54585F') if finish == BLACK else lin('9EA2A9')
-    for text, size, at in (('VIPER V4 PRO', 4.3, (0, 46.6)), ('POWER/DPI', 1.75, (DPI_KEY[0], 64.2))):
-        v.put(label(v, text, size, at), ink)
+    ink = lin('54585F') if black else lin('B4B7BD' if f.base is WHITE else '808388')
+    for text in (('RΛZΞR', 1.7, -13.1, 45.1, .94), ('TM', .65, -1.6, 44.05, .17), ('VIPER', 2.9, -12.85, 49.2, .19), ('V4', 1.7, -.65, 48, .05),
+                 ('PRO', 2.9, 3.5, 49.2, .2), ('POWER/DPI', 1.35, -21.4, SENSOR + 7.2)):
+        v.put(label(v, *text), ink)
+    v.put(marks(v) * .34, ink)
+    if f.body is BLACK:
+        v.outline(solid)
     v.a = solid.astype(np.float32)
-    v.save(out / f'under-{finish}.png', solid)
-    if finish == WHITE:
+    v.save(out / f'under-{name}.png', solid)
+    if name == 'white':
         stencil(v, cap, out / 'key-dpi.png')
 
 
 DPI_KEY = (-16.3, SENSOR)
 
 
-def label(v, text, size, at):
+def label(v, text, cap, x, y, gap=0):
+    """字高 `cap`，从 x 起笔，底边在 y，字距多加 `gap`"""
     im = Image.new('L', (v.w, v.h))
-    f = ImageFont.truetype('C:/Windows/Fonts/bahnschrift.ttf', round(size * K))
-    ImageDraw.Draw(im).text(v.px([at])[0], text, 255, f, 'mm')
+    f = ImageFont.truetype('C:/Windows/Fonts/bahnschrift.ttf', cap * K / .713)
+    f.set_variation_by_axes([350 if cap > 1.6 else 480, 100])
+    d = ImageDraw.Draw(im)
+    for c in text:
+        d.text(v.px([(x, y)])[0], c, 255, f, 'ls')
+        x += f.getlength(c) / K + gap
     return np.asarray(im, np.float32) / 255
 
 
-def wheel(v, y0, y1):
-    """黑色齿纹滚轮，两侧各一圈亮边"""
+def marks(v):
+    """认证标志和型号小字，看不清的字只画竖纹"""
+    arc = lambda x, r, a, b, y=84.6: [(x + r * np.cos(t), y + r * np.sin(t)) for t in np.radians(np.linspace(a, b, 40))]
+    bold = [arc(-17.9, 2.1, 90, 270), arc(-13.5, 2.1, 90, 270), [(-15.5, 84.6), (-13.8, 84.6)],                     # CE
+            [(-11.2, 86.7), (-11.2, 82.5), (-9.4, 82.5)], [(-11.2, 84.6), (-10, 84.6)], arc(-7.6, 2.1, 40, 320), arc(-7.6, 1.1, 45, 315)]   # FCC
+    fine = [[(-25.5, 86.8), (-21.6, 82.4)], [(-25.3, 82.4), (-21.4, 86.8)], [(-25, 82.8), (-22, 82.8), (-22.4, 86.3), (-24.5, 86.3), (-25, 82.8)],  # 垃圾桶打叉
+            rounded([(4.7, 86.8, 0), (1.3, 86.8, .7), (4.7, 81.6, .7), (8.1, 86.8, .7), (4.7, 86.8, 0)]), arc(4.7, 1.15, 60, 330, 84.9), [(4.1, 84.8), (4.6, 85.4), (5.8, 84)],  # 三角打勾
+            [(-2, 88.8), (-3.9, 88.8), (-3.9, 91.2), (-2, 91.2)], arc(-2.3, .7, 60, 300, 90), arc(-2.5, 1.35, 0, 360, 93.6), [(-3.3, 93.6), (-1.7, 93.6)],
+            [(-12.8, 95.7), (-11.3, 95.7)], [(-12.8, 96.2), (-11.3, 96.2)]]
+    blur = [[(x + t, y - .85), (x + t, y)] for x0, n, y in ((-18.8, 5, 91.6), (-9.2, 3, 91.6), (-15.9, 9, 93.2), (-21.4, 14, 94.8), (-20.6, 5, 96.4), (-10.5, 4, 96.4), (-3.1, 6, 96.4))
+            for x in x0 + 7 / 6 * np.arange(n) for t in (0, 1 / 3, 2 / 3)]       # 每个字三竖
+    m = np.maximum.reduce([v.stroke(bold, .48), v.stroke(fine, .24), v.stroke(blur, .18) * .55, v.stroke([arc(-1.7, 2.05, 185, 315), arc(-1.7, 2.05, 5, 143)], .75),
+                           v.mask([(-25.4, 87.9), (-21.3, 87.9), (-21.3, 88.8), (-25.4, 88.8)], [(-4.35, 84.5), (-3.15, 84.5), (-3.75, 85.3)], [(-.25, 84.7), (.95, 84.7), (.35, 83.9)])])      # 圆圈 10 的粗圈和箭头
+    for text in (('10', 2, -2.75, 85.6), ('Model No.', .8, -25.1, 91.6, .04), ('RZ01-', .8, -12.6, 91.6, .12), ('Gaming Mouse', .8, -25.1, 93.2, .09), ('P/No.', .8, -25.1, 94.8, .08),
+                 ('Rating', .8, -25.1, 96.4, .08), ('5V', .8, -14.6, 96.4), ('R-R-RA', .8, -1.4, 89.7, .1), ('RZ01', .8, -1.4, 91, .1)):
+        m = np.maximum(m, label(v, *text))
+    return m
+
+
+def weave(n, x, y, w=1.49, h=1.8615):
+    """碳纤维斜纹布：横丝竖丝各压两格，每往下一行右移一格。常数是把官方图逐格分类后拟合的。
+    左右各一条长灯，前面强后面弱；横丝中间拱起，两头朝向不同，所以一头暗一头亮。"""
+    u, t = x / w - 1.13, y / h - .55
+    row, col = np.floor(t), np.floor(u)
+    weft = (col - row) % 4 < 2
+    q = np.where(weft, (u - row) % 4, (t - col + 3) % 4) - 1                  # 在这一段丝上的位置，-1 到 1
+    calm = 1 - .65 * np.exp(-((np.abs(x) - 27) / 8) ** 2 - ((y - 50) / 9) ** 2)     # 主键外侧下角迎着灯，几乎看不出格子
+    s = np.hypot(n[..., 0] / n[..., 2] + .045 * q * weft * calm, .02)                # 表面往左右歪多少，取绝对值，中线处抹圆，免得有断缝
+    lamp = .116 * np.exp(-((s - .28 - .0022 * (y - 33)) / .138) ** 2 - ((y - 33) / 33) ** 2)
+    lamp += .0035 * np.exp(-((s - .29) / .08) ** 2) * np.interp(y, (98, 116), (1, 0))     # 尾部两侧还剩一点光
+    base = np.where(weft, np.interp(y, (48, 75), (.0022, .0103)), .016) * np.interp(y, (100, 122), (1, .8))
+    tilt = np.interp(y, (20, 42, 68, 88, 127), (-.21, -.02, .50, 0, .26)) * np.clip(np.abs(x) / 16, .2, 1)    # 竖丝两头的明暗差
+    noise = np.random.default_rng(3).normal(0, 1, x.shape).astype(np.float32)
+    hair = np.where(weft, gaussian_filter(noise, (.05 * K, .7 * K)), gaussian_filter(noise, (.7 * K, .05 * K))) * K * .7
+    light = (base + lamp) * np.where(weft, 1, np.exp(tilt * q - np.interp(y, (62, 80), (.16, .04)) * q * q)) * (1 + np.interp(y, (70, 95), (.08, .035)) * calm * hair)
+    return light[..., None] * np.stack([.84 + .6 * light, np.full_like(light, 1.01), np.maximum(1.36 - 2.4 * light, 1.2)], -1)      # 越暗越蓝
+
+
+def wheel(v, y0, y1, bright, edge, spot=(-.22, .5), deep=1):
+    """齿纹滚轮，两侧各一圈亮边"""
     (_, a), (_, b) = p2(0, y0), p2(0, y1)
     c, r = (a + b) / 2, (b - a) / 2
     t = np.clip((v.y - c) / r, -1, 1)
     ang = np.arcsin(t)
     tread = (np.abs(v.x) < 22.5 / MM) & (np.abs(v.y - c) < r)
     rib = np.abs(np.sin(ang * 21))
-    lum = (.010 + .052 * np.exp(-((t + .22) / .5) ** 2)) * (.22 + .78 * rib ** .7) + .004
+    lum = (.010 + .052 * np.exp(-((t - spot[0]) / spot[1]) ** 2)) * (.22 + .78 * rib ** .7) ** deep + .004 / deep
     lum = lum * (1 - .5 * (np.abs(v.x) * MM / 22.5) ** 6)
-    v.put(tread, lum[..., None] * np.array([.98, 1, 1.05]))
+    v.put(tread, lum[..., None] * bright * np.array([.98, 1, 1.05]))
     for s in (-1, 1):
         rim = (np.abs(v.x * s - 25 / MM) < 2.1 / MM) & (np.abs(v.y - c) < r * .975)
         k = .10 + .62 * np.exp(-((t + .15) / .62) ** 2)
-        v.put(rim, k[..., None] * np.array([.95, .98, 1.0]))
+        v.put(rim, k[..., None] * edge)
 
 
 def stencil(v, m, path):
@@ -384,7 +534,9 @@ if __name__ == '__main__':
     out = Path(sys.argv[1])
     out.mkdir(parents=True, exist_ok=True)
     pick = sys.argv[2:]
-    for name in ('top', 'under'):
-        for finish in (WHITE, BLACK):
-            if not pick or f'{name}-{finish}' in pick:
-                globals()[name](finish, out)
+    for side in (top, under):
+        for name in FINISHES:
+            if side is under and name == 'carbon':     # 碳纤维款的底面就是黑色款
+                continue
+            if not pick or f'{side.__name__}-{name}' in pick:
+                side(name, out)

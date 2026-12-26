@@ -3,7 +3,7 @@ import { T, Scroll, Icon, Press, Button, Kind, Tool, Switch, Segments, Slide, Nu
 
 export enum Item {
     rate, stage, dpi-x, dpi-y, split, lod, lift, land, angle, sleep, battery, led,
-    slot, feel, deadzone, landing, rest, downshift, snap, scan, sync,
+    slot, deadzone, landing, rest, downshift, snap, scan, sync,
     dynamic, mode, threshold, node, action, modifier, usage
 }
 export enum Act {
@@ -25,6 +25,9 @@ export global S {
     in property <bool> demo;
     in property <string> trouble;       // 没连上的原因，空表示连着
     in property <bool> loaded;          // 读到过设置
+    in property <int> edition: -1;      // 雷蛇的外观编号，-1 是没读到，这时不画鼠标
+    in property <image> art;            // 联名款的图案，和机身图一样大；下载好才有
+    in property <int> art-for: -1;      // 图案属于哪个编号
     in property <bool> wired;
     in property <int> charge: -1;
     in property <bool> charging;
@@ -72,10 +75,9 @@ export global S {
 
     in property <bool> has-slot;
     in property <bool> slot;
-    in property <string> feel-was;
-    in property <string> habit-was;
+    in property <string> still-was;
+    in property <string> motion-was;
     in property <string> scan-was;
-    in property <int> feel: -1;
     in property <int> deadzone;
     in property <int> landing;
     in property <bool> rest;
@@ -173,13 +175,30 @@ component Side {
 // 产品图。图片四周留了 12 毫米给阴影，k 是每毫米多少像素
 component Shot inherits Image {
     in property <length> k;
+    visible: S.edition >= 0;
     image-fit: fill;
     width: 89 * k;
     height: 151.1 * k;
 }
-component TopShot inherits Shot { source: T.dark ? @image-url("img/top-white.png") : @image-url("img/top-black.png"); }
-component UnderShot inherits Shot { source: T.dark ? @image-url("img/under-white.png") : @image-url("img/under-black.png"); }
-
+// 按鼠标的外观编号选图，不认识的当黑色款
+component TopShot inherits Shot {
+    source: S.edition == 128 ? @image-url("img/top-white.png")
+        : S.edition == 129 ? @image-url("img/top-carbon.png")
+        : S.edition == 130 ? @image-url("img/top-green.png")
+        : S.edition == 131 ? @image-url("img/top-faker.png")
+        : S.edition == 132 ? @image-url("img/top-purple.png")
+        : S.edition == 133 ? @image-url("img/top-pixel.png")
+        : @image-url("img/top-black.png");
+    Image { width: 100%; height: 100%; image-fit: fill; source: S.art; visible: S.art-for == S.edition; }
+}
+component UnderShot inherits Shot {
+    source: S.edition == 128 ? @image-url("img/under-white.png")
+        : S.edition == 130 ? @image-url("img/under-green.png")
+        : S.edition == 131 ? @image-url("img/under-faker.png")
+        : S.edition == 132 ? @image-url("img/under-purple.png")
+        : S.edition == 133 ? @image-url("img/under-pixel.png")
+        : @image-url("img/under-black.png");
+}
 
 component Battery inherits Rectangle {
     width: 25px;
@@ -198,7 +217,8 @@ component Rail inherits Rectangle {
         HorizontalLayout {
             height: 88px;
             spacing: 8px;
-            TopShot { k: 0.58px; opacity: S.trouble == "" ? 1 : 0.35; }
+            padding-left: S.edition < 0 ? 12px : 0;
+            if S.edition >= 0: TopShot { k: 0.58px; }
             VerticalLayout {
                 alignment: center;
                 spacing: 4px;
@@ -505,7 +525,7 @@ component Closeup inherits Rectangle {
         y: -15px;
         height: parent.height + 15px;
         clip: true;
-        UnderShot { k: 2.5px; y: -82px; opacity: S.trouble == "" ? 1 : 0.35; }
+        UnderShot { k: 2.5px; y: -82px; }
         Rectangle { y: parent.height - 56px; height: 56px; background: @linear-gradient(0deg, T.card, T.card.with-alpha(0)); }
     }
 }
@@ -513,7 +533,7 @@ component Closeup inherits Rectangle {
 // 传感器页右边：实测的扫描率，以及和原厂不同的项
 component Readout inherits Card {
     gap: 14px;
-    Closeup { }
+    if S.edition >= 0: Closeup { }
     VerticalLayout {
         spacing: 2px;
         Text { text: S.hz-title; color: T.dim; font-size: 12px; }
@@ -548,10 +568,9 @@ component Sensor inherits Scroll {
             if S.sensor-notice != "": Notice { text: S.sensor-notice; }
             Card {
                 Group {
-                    title: "手感";
-                    was: S.feel-was;
-                    revert => { S.revert(Item.feel); }
-                    Segments { label: "手感"; items: ["原厂", "接近 V3 Pro", "零死区", "全部为零"]; current: S.feel; enabled: S.ready; picked(i) => { S.set(Item.feel, i, 0); } }
+                    title: "静止时";
+                    was: S.still-was;
+                    revert => { S.revert(Item.deadzone); }
                     Line {
                         label-width: 190px;
                         title: "静止死区";
@@ -559,15 +578,32 @@ component Sensor inherits Scroll {
                         Dial { label: "静止死区"; lo: 0; hi: 63; from: 40; stock: 40; value: S.deadzone; changed(v) => { S.set(Item.deadzone, 0, v); } }
                     }
                     Line {
+                        title: "静止时降低 CPI";
+                        tip: "鼠标不动时，传感器临时降低精度";
+                        Switch { label: "静止时降低 CPI"; on: S.downshift; enabled: S.ready; changed(v) => { S.set(Item.downshift, 0, v ? 1 : 0); } }
+                    }
+                    Line {
+                        title: "休息模式";
+                        tip: "鼠标不动时减少采样，省电";
+                        Switch { label: "休息模式"; on: S.rest; enabled: S.ready; changed(v) => { S.set(Item.rest, 0, v ? 1 : 0); } }
+                    }
+                }
+            }
+            Card {
+                Group {
+                    title: "移动时";
+                    was: S.motion-was;
+                    revert => { S.revert(Item.landing); }
+                    Line {
                         label-width: 190px;
                         title: "落地平滑";
                         tip: "抬起再放下后，开头一段的平滑";
                         Dial { label: "落地平滑"; lo: 0; hi: 32; from: 32; stock: 32; value: S.landing; changed(v) => { S.set(Item.landing, 0, v); } }
                     }
                     Line {
-                        title: "静止时降低 CPI";
-                        tip: "鼠标不动时，传感器临时降低精度";
-                        Switch { label: "静止时降低 CPI"; on: S.downshift; enabled: S.ready; changed(v) => { S.set(Item.downshift, 0, v ? 1 : 0); } }
+                        title: "直线修正";
+                        tip: "把接近水平或竖直的移动拉直";
+                        Switch { label: "直线修正"; on: S.snap; enabled: S.ready; changed(v) => { S.set(Item.snap, 0, v ? 1 : 0); } }
                     }
                 }
             }
@@ -583,23 +619,6 @@ component Sensor inherits Scroll {
                         title: "帧同步";
                         tip: "让传感器采样和回报对齐";
                         Switch { label: "帧同步"; on: S.sync; enabled: S.ready; changed(v) => { S.set(Item.sync, 0, v ? 1 : 0); } }
-                    }
-                }
-            }
-            Card {
-                Group {
-                    title: "其他";
-                    was: S.habit-was;
-                    revert => { S.revert(Item.rest); }
-                    Line {
-                        title: "休息模式";
-                        tip: "鼠标不动时减少采样，省电";
-                        Switch { label: "休息模式"; on: S.rest; enabled: S.ready; changed(v) => { S.set(Item.rest, 0, v ? 1 : 0); } }
-                    }
-                    Line {
-                        title: "直线修正";
-                        tip: "把接近水平或竖直的移动拉直";
-                        Switch { label: "直线修正"; on: S.snap; enabled: S.ready; changed(v) => { S.set(Item.snap, 0, v ? 1 : 0); } }
                     }
                 }
             }
@@ -627,12 +646,12 @@ component Offer inherits Scroll {
                 for row[i] in [
                     { name: "", hint: "", stock: "原厂", ours: "补丁" },
                     { name: "静止死区", hint: "停住后要移动多少才有反应", stock: "40", ours: "0 到 63" },
-                    { name: "落地平滑", hint: "抬起再放下后，开头一段的平滑", stock: "32", ours: "0 到 32" },
                     { name: "静止时降低 CPI", hint: "鼠标不动时，传感器临时降低精度", stock: "开", ours: "可关" },
+                    { name: "休息模式", hint: "鼠标不动时减少采样，省电", stock: "关", ours: "可开" },
+                    { name: "落地平滑", hint: "抬起再放下后，开头一段的平滑", stock: "32", ours: "0 到 32" },
+                    { name: "直线修正", hint: "把接近水平或竖直的移动拉直", stock: "关", ours: "可开" },
                     { name: "扫描率", hint: "传感器每秒采样的次数", stock: "跟随回报率", ours: "最高 16000 Hz" },
                     { name: "帧同步", hint: "让传感器采样和回报对齐", stock: "开", ours: "可关" },
-                    { name: "休息模式", hint: "鼠标不动时减少采样，省电", stock: "关", ours: "可开" },
-                    { name: "直线修正", hint: "把接近水平或竖直的移动拉直", stock: "关", ours: "可开" },
                 ]: Rectangle {
                     height: i == 0 ? 28px : 54px;
                     accessible-role: text;
@@ -657,7 +676,7 @@ component Offer inherits Scroll {
             alignment: start;
             Card {
                 width: ((root.width - 2 * T.gutter(root.width)) * 0.34).clamp(272px, 340px);
-                Closeup { }
+                if S.edition >= 0: Closeup { }
                 VerticalLayout {
                     spacing: 4px;
                     Hint { text: "基于 v1.04.01，可以刷回原厂"; }
@@ -895,6 +914,7 @@ component Lead inherits Path {
     in property <length> x1;
     in property <length> y1;
     in property <bool> hot;
+    visible: S.edition >= 0;
     x: 0;
     y: 0;
     width: 100%;
@@ -910,6 +930,7 @@ component Dot inherits Rectangle {
     in property <bool> hot;
     in property <length> at-x;
     in property <length> at-y;
+    visible: S.edition >= 0;
     x: at-x - 4px;
     y: at-y - 4px;
     width: 8px;
@@ -972,7 +993,7 @@ component Keys inherits Scroll {
             x: board.under-x;
             y: board.under-y;
             Mask { source: @image-url("img/key-dpi.png"); hot: f5.hot || t5.has-hover; changed-key: S.keys[5].was != ""; opacity: self.hot ? 0.8 : self.changed-key ? 0.6 : 0; }
-            t5 := TouchArea { x: 24 * board.k2; y: 65 * board.k2; width: 9 * board.k2; height: 10 * board.k2; }
+            t5 := TouchArea { x: 24 * board.k2; y: 69.5 * board.k2; width: 9 * board.k2; height: 10 * board.k2; }
         }
         Lead { hot: f0.hot || t0.has-hover; x0: board.px(-17); y0: board.py(19); x1: board.left + board.side; y1: board.row1 + 44px; }
         Lead { hot: f4.hot || t4.has-hover; x0: board.px(-30.2); y0: board.py(49.5); x1: board.left + board.side; y1: board.row2 + 44px; }
@@ -985,7 +1006,7 @@ component Keys inherits Scroll {
         Dot { hot: f3.hot || t3.has-hover; at-x: board.px(-30.2); at-y: board.py(69); }
         Dot { hot: f1.hot || t1.has-hover; at-x: board.px(17); at-y: board.py(14); }
         Dot { hot: f2.hot || t2.has-hover; at-x: board.px(0); at-y: board.py(27); }
-        Dot { hot: f5.hot || t5.has-hover; at-x: board.under-x + 28.2 * board.k2; at-y: board.under-y + 69.7 * board.k2; }
+        Dot { hot: f5.hot || t5.has-hover; at-x: board.under-x + 28.2 * board.k2; at-y: board.under-y + 74.2 * board.k2; }
 
         f0 := KeyField { index: 0; x: board.left; y: board.row1; width: board.side; }
         f4 := KeyField { index: 4; x: board.left; y: board.row2; width: board.side; }
@@ -1002,23 +1023,22 @@ component Step inherits HorizontalLayout {
     in property <string> hint;
     in property <bool> done;
     spacing: 14px;
-    VerticalLayout {
-        alignment: start;
+    Rectangle {
+        width: 32px;
         Rectangle {
-            width: 26px;
-            height: 26px;
-            border-radius: 13px;
+            y: head.y + (head.height - self.height) / 2;
+            height: 32px;
+            border-radius: 16px;
             background: root.done ? T.accent : T.field;
-            if root.done: Icon { size: 16px; source: @image-url("icon/check.svg"); colorize: T.on-accent; }
+            if root.done: Icon { size: 18px; source: @image-url("icon/check.svg"); colorize: T.on-accent; }
             if !root.done: Text { text: root.number; color: T.dim; font-weight: 700; font-family: T.digits; }
         }
     }
     VerticalLayout {
         horizontal-stretch: 1;
-        spacing: 12px;
-        VerticalLayout {
-            spacing: 2px;
-            padding-top: 3px;
+        spacing: 14px;
+        head := VerticalLayout {
+            spacing: 3px;
             Text { text: root.name; font-weight: 700; color: T.text; }
             Hint { text: root.hint; }
         }
@@ -1105,7 +1125,6 @@ component Connect inherits Rectangle {
     VerticalLayout {
         alignment: center;
         spacing: 8px;
-        Rectangle { height: 250px; TopShot { k: 1.65px; opacity: 0.4; } }
         if S.busy != "": HorizontalLayout { alignment: center; Busy { size: 24px; } }
         Text { text: S.busy == "" ? (S.trouble == "" ? "没有读到设置" : S.trouble) : S.brief ? "正在连接…" : S.busy; font-size: 20px; font-weight: 700; color: T.text; horizontal-alignment: center; wrap: word-wrap; }
         if S.busy == "": Text { text: "插上数据线，或插上接收器并晃动鼠标"; color: T.dim; horizontal-alignment: center; wrap: word-wrap; }

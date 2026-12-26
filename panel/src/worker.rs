@@ -1,6 +1,6 @@
 //! 后台线程：独占 HID，界面只通过消息与它交互。刷机也在这里等待，因此刷机期间不会有任何 HID 读写。
-use crate::{hid, mouse::*, patch, sim::Sim};
-use std::{fs, path::PathBuf, process::Command, sync::mpsc::*, thread::sleep, time::Duration};
+use crate::{art, hid, mouse::*, patch, sim::Sim};
+use std::{fs, path::{Path, PathBuf}, process::Command, sync::{Arc, atomic::{AtomicU8, Ordering::Relaxed}, mpsc::*}, thread::sleep, time::Duration};
 
 pub enum Job {
     Refresh,
@@ -23,6 +23,8 @@ pub enum Msg {
     /// Err = 没连上，附原因
     State(std::result::Result<Box<State>, String>),
     Done(std::result::Result<String, String>),
+    /// 这个外观编号的图案准备好了
+    Art(u8, art::Layer),
 }
 
 enum Port {
@@ -52,14 +54,16 @@ struct Worker {
     stale: Option<[u8; 5]>,
     events: Sender<Msg>,
     /// 有新消息时叫醒界面
-    wake: Box<dyn Fn() + Send>,
+    wake: Arc<dyn Fn() + Send + Sync>,
+    /// 最近一次去取图案的外观编号，0 是还没取过；没取到也不再试，等下次启动
+    art: Arc<AtomicU8>,
 }
 
 /// `demo`：Some(是否已打补丁) 时用模拟鼠标。
-pub fn spawn(demo: Option<bool>, wake: impl Fn() + Send + 'static) -> (Sender<Job>, Receiver<Msg>) {
+pub fn spawn(demo: Option<bool>, wake: impl Fn() + Send + Sync + 'static) -> (Sender<Job>, Receiver<Msg>) {
     let (jobs, inbox) = channel();
     let (events, outbox) = channel();
-    std::thread::spawn(move || Worker { port: simulated(demo), stale: None, events, wake: Box::new(wake) }.run(inbox));
+    std::thread::spawn(move || Worker { port: simulated(demo), stale: None, events, wake: Arc::new(wake), art: Arc::default() }.run(inbox));
     (jobs, outbox)
 }
 
@@ -133,7 +137,22 @@ impl Worker {
             let want = expected_mode(s.settings.rate?, s.info.wired, s.settings.slot?);
             s.sensor.filter(|&regs| classify(regs) != Some(want))
         });
+        let art = state.as_ref().ok().and_then(|s| art::find(s.info.edition?));
         self.send(Msg::State(state));
+        if let Some(art) = art
+            && self.art.swap(art.edition, Relaxed) != art.edition
+        {
+            let (events, wake, latest) = (self.events.clone(), self.wake.clone(), self.art.clone());
+            std::thread::spawn(move || {
+                // 下载期间可能换了另一只鼠标，别盖掉它的图案
+                if let Some(layer) = art.load()
+                    && latest.load(Relaxed) == art.edition
+                {
+                    let _ = events.send(Msg::Art(art.edition, layer));
+                    wake();
+                }
+            });
+        }
     }
 
     fn mouse(&mut self) -> std::result::Result<Mouse<'_>, String> {
@@ -222,26 +241,31 @@ fn io(what: &str) -> impl Fn(std::io::Error) -> String + '_ {
     move |e| format!("{what}：{e}")
 }
 
-pub fn use_updater(path: &std::path::Path) -> std::result::Result<(), String> {
+pub fn use_updater(path: &Path) -> std::result::Result<(), String> {
     let bytes = fs::read(path).map_err(io("读取更新器失败"))?;
     patch::check_updater(&bytes)?;
     fs::create_dir_all(data_dir()).map_err(io("创建数据目录失败"))?;
     fs::write(updater_path(), bytes).map_err(io("保存更新器失败"))
 }
 
-fn download_updater() -> std::result::Result<(), String> {
+/// 用 Windows 自带的 curl 下载。内容对不对由调用的地方用 SHA-256 把关。
+pub fn fetch(url: &str, to: &Path) -> std::result::Result<(), String> {
     fs::create_dir_all(data_dir()).map_err(io("创建数据目录失败"))?;
-    let tmp = data_dir().join("download.tmp");
-    // Windows 自带 curl；内容由 SHA-256 把关
     let out = hidden("curl.exe")
         .args(["--fail", "--silent", "--show-error", "--location", "--proto", "=https", "--max-time", "120", "--output"])
-        .arg(&tmp)
-        .arg(patch::UPDATER_URL)
+        .arg(to)
+        .arg(url)
         .output()
         .map_err(io("启动 curl.exe 失败"))?;
     if !out.status.success() {
         return Err(format!("下载失败：{}", String::from_utf8_lossy(&out.stderr).trim()));
     }
+    Ok(())
+}
+
+fn download_updater() -> std::result::Result<(), String> {
+    let tmp = data_dir().join("download.tmp");
+    fetch(patch::UPDATER_URL, &tmp)?;
     let result = use_updater(&tmp);
     let _ = fs::remove_file(&tmp);
     result

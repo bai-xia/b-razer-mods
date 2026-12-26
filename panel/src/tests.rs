@@ -300,8 +300,9 @@ fn end_to_end(name: &str, wired: bool, patched: bool) {
     let path = image(name, patched);
     let mut emu = Emu::new(&path, wired);
     let mut m = Mouse(&mut emu);
-    let version = m.info().unwrap().version;
-    assert_eq!(version, if patched { vv4_firmware::VERSION } else { [1, 4, 1] });
+    let info = m.info().unwrap();
+    assert_eq!(info.version, if patched { vv4_firmware::VERSION } else { [1, 4, 1] });
+    assert_eq!(info.edition, Some(0));
     let now = m.settings();
     assert_eq!(now.slot, patched.then_some(Slot::EMPTY));
     assert_eq!(now.rate, Some(1000));

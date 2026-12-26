@@ -217,6 +217,12 @@ impl App {
                 self.busy = None;
                 self.updater = updater_path().exists();
             }
+            Msg::Art(edition, layer) => {
+                let Some(ui) = self.ui.upgrade() else { return };
+                let s = ui.global::<S>();
+                s.set_art(slint::Image::from_rgba8_premultiplied(layer));
+                s.set_art_for(edition.into());
+            }
         }
     }
 
@@ -416,7 +422,7 @@ impl App {
                     self.parked = Some(std::mem::replace(s, Slot::EMPTY));
                 }
             }
-            Item::Feel | Item::Deadzone | Item::Landing | Item::Rest | Item::Downshift | Item::Snap | Item::Scan | Item::Sync => {
+            Item::Deadzone | Item::Landing | Item::Rest | Item::Downshift | Item::Snap | Item::Scan | Item::Sync => {
                 // 没开自定义设置时直接改也行，从原厂值开始
                 let Some(s) = &mut d.slot else { return };
                 let was = saved_slot(b);
@@ -424,12 +430,6 @@ impl App {
                     *s = Slot::STOCK;
                 }
                 match item {
-                    Item::Feel => {
-                        let f = FEEL[i.min(3)];
-                        s.deadzone = f.0;
-                        (s.land_a, s.land_b) = landing_regs(f.1);
-                        set(&mut s.flags, flag::DOWNSHIFT, f.2);
-                    }
                     Item::Deadzone => s.deadzone = fit(0, 63, Some(was.deadzone.into())) as u8,
                     Item::Landing if n == was.land_b as i32 => (s.land_a, s.land_b) = (was.land_a, was.land_b),
                     Item::Landing => (s.land_a, s.land_b) = landing_regs(n.clamp(0, 32) as u8),
@@ -504,22 +504,25 @@ impl App {
             Item::Led => d.leds = b.leds,
             Item::Dynamic => d.dynamic.clone_from(&b.dynamic),
             Item::Node => d.curve.clone_from(&b.curve),
-            Item::Feel | Item::Scan | Item::Rest => {
+            Item::Deadzone | Item::Landing | Item::Scan => {
                 let Some(s) = &mut d.slot else { return };
                 let was = saved_slot(b);
                 if !s.active() {
                     *s = Slot::STOCK;
                 }
                 let bits = match item {
-                    Item::Feel => {
-                        (s.deadzone, s.land_a, s.land_b) = (was.deadzone, was.land_a, was.land_b);
-                        flag::DOWNSHIFT
+                    Item::Deadzone => {
+                        s.deadzone = was.deadzone;
+                        flag::DOWNSHIFT | flag::DISABLE_REST
                     }
-                    Item::Scan => {
+                    Item::Landing => {
+                        (s.land_a, s.land_b) = (was.land_a, was.land_b);
+                        flag::ANGLE_SNAP
+                    }
+                    _ => {
                         s.fps = was.fps;
                         flag::SCAN_16K | flag::SYNC_OFF
                     }
-                    _ => flag::DISABLE_REST | flag::ANGLE_SNAP,
                 };
                 s.flags = s.flags & !bits | was.flags & bits;
                 self.unslot();
@@ -539,6 +542,7 @@ impl App {
         s.set_demo(self.demo.is_some());
         s.set_trouble(self.device.as_ref().err().map(|e| if e.is_empty() { "正在连接…" } else { e }).unwrap_or_default().into());
         s.set_loaded(*b != Settings::default());
+        s.set_edition(info.and_then(|i| i.edition).map_or(-1, Into::into));
         s.set_wired(info.is_some_and(|i| i.wired));
         s.set_charge(info.and_then(|i| i.battery).map_or(-1, Into::into));
         s.set_charging(info.is_some_and(|i| i.charging == Some(true)));
@@ -660,18 +664,18 @@ impl App {
         let now = slot.filter(|_| on).unwrap_or(Slot::STOCK);
         s.set_slot(on);
         let has = |s: &Slot, bit: u8| s.flags & bit != 0;
-        let landing = |s: &Slot| (s.land_a, s.land_b);
         let flip = |bit, name: &str, invert| (has(&now, bit) != has(&old, bit), format!("{name}{}", on_off(has(&old, bit) != invert)));
-        s.set_feel_was(differing([
+        s.set_still_was(differing([
             (now.deadzone != old.deadzone, format!("死区 {}", old.deadzone)),
-            (landing(&now) != landing(&old), format!("平滑 {}", old.land_b)),
             flip(flag::DOWNSHIFT, "降 CPI ", false),
+            flip(flag::DISABLE_REST, "休息模式", true),
         ]));
-        let feel = |f: &(u8, u8, bool)| (now.deadzone, landing(&now), has(&now, flag::DOWNSHIFT)) == (f.0, landing_regs(f.1), f.2);
-        s.set_feel(FEEL.iter().position(feel).map_or(-1, |i| i as i32));
+        s.set_motion_was(differing([
+            ((now.land_a, now.land_b) != (old.land_a, old.land_b), format!("平滑 {}", old.land_b)),
+            flip(flag::ANGLE_SNAP, "直线修正", false),
+        ]));
         s.set_deadzone(now.deadzone.into());
         s.set_landing(now.land_b.into());
-        s.set_habit_was(differing([flip(flag::DISABLE_REST, "休息模式", true), flip(flag::ANGLE_SNAP, "直线修正", false)]));
         s.set_rest(!has(&now, flag::DISABLE_REST));
         s.set_downshift(has(&now, flag::DOWNSHIFT));
         s.set_snap(has(&now, flag::ANGLE_SNAP));
@@ -775,8 +779,6 @@ fn path(curve: &[f32]) -> String {
 const LEDS: [&str; 5] = ["关闭", "连接状态", "电量", "回报率", "低电量提醒"];
 const KEYS: [&str; EDITABLE_BUTTONS] = ["左键", "右键", "滚轮按下", "侧键（后）", "侧键（前）", "底部 DPI 键"];
 const MODES: [&str; 4] = ["经典", "自然", "跳跃", "自定义曲线"];
-/// 手感预设：静止死区、落地平滑、静止时降低 CPI；顺序同界面
-const FEEL: [(u8, u8, bool); 4] = [(40, 32, true), (32, 2, false), (0, 2, false), (0, 0, false)];
 /// fps 档、是否 16K、名字；顺序同界面
 const SCAN: [(u8, bool, &str); 4] = [(0, false, "跟随回报率"), (2, false, "至少 4000"), (3, false, "固定 8000"), (4, true, "固定 16000")];
 /// 只有原厂低电量模式（Mode E）会把 b6:57 设成这个值
@@ -809,12 +811,12 @@ fn slot_parts(slot: Option<Slot>) -> [(&'static str, String); 7] {
     let scan = SCAN.iter().find(|c| (c.0, c.1) == (s.fps, has(flag::SCAN_16K))).map_or("其他组合", |c| c.2);
     [
         ("静止死区", s.deadzone.to_string()),
-        ("落地平滑", s.land_b.to_string()),
         ("静止时降低 CPI", on_off(has(flag::DOWNSHIFT)).into()),
+        ("休息模式", on_off(!has(flag::DISABLE_REST)).into()),
+        ("落地平滑", s.land_b.to_string()),
+        ("直线修正", on_off(has(flag::ANGLE_SNAP)).into()),
         ("扫描率", scan.into()),
         ("帧同步", on_off(!has(flag::SYNC_OFF)).into()),
-        ("休息模式", on_off(!has(flag::DISABLE_REST)).into()),
-        ("直线修正", on_off(has(flag::ANGLE_SNAP)).into()),
     ]
 }
 fn on_off(on: bool) -> &'static str {
@@ -1224,11 +1226,13 @@ mod tests {
         t.both(|s| s.slot = Some(tuned));
         t.type_over("静止死区", "5");
         t.click(AccessibleRole::Switch, "休息模式"); // 原厂是关
-        assert_eq!(slot().flags & flag::DISABLE_REST, 0);
-        assert_eq!(t.ui.global::<S>().get_pending(), 2);
-        t.click(BUTTON, "手感改回鼠标里的值");
-        assert_eq!((slot().deadzone, t.ui.global::<S>().get_pending()), (20, 1));
-        t.click(BUTTON, "其他改回鼠标里的值");
+        t.type_over("落地平滑", "2");
+        t.click(AccessibleRole::Switch, "直线修正"); // 原厂是关
+        assert_eq!(slot().flags & (flag::DISABLE_REST | flag::ANGLE_SNAP), flag::ANGLE_SNAP);
+        assert_eq!(t.ui.global::<S>().get_pending(), 4);
+        t.click(BUTTON, "静止时改回鼠标里的值");
+        assert_eq!((slot().deadzone, slot().land_b, t.ui.global::<S>().get_pending()), (20, 2, 2));
+        t.click(BUTTON, "移动时改回鼠标里的值");
         assert!(t.edited().is_empty());
 
         t.click(AccessibleRole::Switch, "自定义传感器设置");
@@ -1240,6 +1244,29 @@ mod tests {
         assert_eq!(mode_diff((8000, true), (1000, true)), "8000 Hz");
         assert_eq!(mode_diff((8000, false), (8000, true)), "帧同步关");
         assert_eq!(mode_diff((8000, false), (1000, true)), "8000 Hz，帧同步关");
+    }
+
+    /// 界面上的鼠标跟着真鼠标的外观走，断开或读不到就不画
+    #[test]
+    fn edition_follows_mouse() {
+        let t = Desk::new();
+        let shown = || t.ui.global::<S>().get_edition();
+        let seen = |edition| {
+            let Msg::State(Ok(mut s)) = state(true) else { unreachable!() };
+            s.info.edition = edition;
+            t.receive(Msg::State(Ok(s)));
+        };
+        assert_eq!(shown(), 0);
+        seen(Some(130));
+        assert_eq!(shown(), 130);
+        t.receive(Msg::State(Err("没有找到".into())));
+        assert_eq!(shown(), -1);
+        seen(Some(130));
+        seen(None);
+        assert_eq!(shown(), -1);
+        t.receive(Msg::Art(131, crate::art::Layer::new(534, 906)));
+        let s = t.ui.global::<S>();
+        assert_eq!((s.get_art_for(), s.get_art().size().width), (131, 534));
     }
 
     /// 演示里改的东西不能带到真鼠标上，反过来也一样

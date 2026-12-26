@@ -25,7 +25,7 @@ pub fn version_string([a, b, c]: [u8; 3]) -> String {
     format!("{a}.{b:02}.{c:02}")
 }
 
-fn sha(data: &[u8]) -> String {
+pub fn sha(data: &[u8]) -> String {
     Sha256::digest(data).iter().map(|b| format!("{b:02x}")).collect()
 }
 

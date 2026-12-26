@@ -435,6 +435,7 @@ name = "b-razer-mods"
 version = "0.1.0"
 dependencies = [
  "i-slint-backend-testing",
+ "image",
  "rfd",
  "serde",
  "serde_json",
