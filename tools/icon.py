@@ -1,4 +1,4 @@
-"""把 panel/ui/img 里的 app.svg、app-small.svg 转成 app.png 和 app.ico。改了图标才需要运行。
+"""把 panel/ui/img 里的 app.svg、app-small.svg、app-24.svg 转成 app.png 和 app.ico。改了图标才需要运行。
 
 python tools/icon.py        依赖：pip install pillow resvg-py
 """
@@ -12,7 +12,7 @@ IMG = Path(__file__).parent.parent / "panel/ui/img"
 
 
 def draw(size):
-    svg = IMG / ("app.svg" if size > 32 else "app-small.svg")
+    svg = IMG / ("app.svg" if size > 32 else "app-24.svg" if size == 24 else "app-small.svg")
     png = resvg_py.svg_to_bytes(svg_string=svg.read_text("utf-8"), width=size, height=size)
     return Image.open(io.BytesIO(bytes(png))).convert("RGBA")
 

@@ -1,5 +1,4 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" fill="#33DD99">
-  <!-- 8x8 grid, 32 units per cell. The bit at (192,0) has the exact shape of the hole in the b at (64,128). -->
-  <path fill-rule="evenodd" d="M0 18C0 6 6 0 18 0H46C58 0 64 6 64 18V64H112C174 64 208 98 208 160C208 222 174 256 112 256H36C12 256 0 244 0 220ZM82 128C70 128 64 134 64 146V174C64 186 70 192 82 192H110C122 192 128 186 128 174V146C128 134 122 128 110 128Z"/>
-  <path d="M210 0C198 0 192 6 192 18V46C192 58 198 64 210 64H238C250 64 256 58 256 46V18C256 6 250 0 238 0Z"/>
+  <!-- 8x8 grid, 32 units per cell. Stem, bowl wall and hole are all 64 wide; the bit lines up with the right edge of the b -->
+  <path fill-rule="evenodd" d="M32 16A16 16 0 0 1 48 0H80A16 16 0 0 1 96 16V64H128C190 64 224 98 224 160C224 222 190 256 128 256H64A32 32 0 0 1 32 224ZM128 128C150.4 128 160 137.6 160 160S150.4 192 128 192S96 182.4 96 160S105.6 128 128 128ZM188 0H212A12 12 0 0 1 224 12V36A12 12 0 0 1 212 48H188A12 12 0 0 1 176 36V12A12 12 0 0 1 188 0Z"/>
 </svg>
