@@ -23,6 +23,8 @@ pub struct Sim {
     pub writes: Vec<(u8, u8, u8)>,
     /// 命中的写命令返回失败，测试用
     pub fail: Option<(u8, u8)>,
+    /// 鼠标关机，只剩接收器，测试用
+    pub off: bool,
 }
 
 impl Sim {
@@ -55,6 +57,7 @@ impl Sim {
             buttons: BUTTON_IDS.map(click),
             writes: vec![],
             fail: None,
+            off: false,
         }
     }
 
@@ -85,7 +88,11 @@ impl Sim {
         if q[2] == 0xFF && self.wired {
             return Err(4);
         }
+        if q[2] != 0xFF && self.off {
+            return Err(4);
+        }
         match (class, cmd) {
+            (0x00, 0xB8) => a[0] = !self.off as u8,
             (0x00, 0x86) => a[..3].fill(0), // 黑色款
             (0x00, 0x87) => a[..4].copy_from_slice(if self.hook.is_some() { &[1, 50, 0, 0] } else { &[1, 4, 1, 0] }),
             (0x00, 0x93) => a[..4].copy_from_slice(&[1, 4, 1, 0]),

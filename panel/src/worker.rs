@@ -3,6 +3,8 @@ use crate::{art, hid, mouse::*, patch, sim::Sim};
 use std::{fs, path::{Path, PathBuf}, process::Command, sync::{Arc, atomic::{AtomicU8, Ordering::Relaxed}, mpsc::*}, thread::sleep, time::Duration};
 
 pub enum Job {
+    /// 接收器发来通知：鼠标连上或断开了
+    Link,
     Refresh,
     /// 换成模拟鼠标（Some(是否已打补丁)），或换回真鼠标
     Demo(Option<bool>),
@@ -63,6 +65,8 @@ struct Worker {
 pub fn spawn(demo: Option<bool>, wake: impl Fn() + Send + Sync + 'static) -> (Sender<Job>, Receiver<Msg>) {
     let (jobs, inbox) = channel();
     let (events, outbox) = channel();
+    let link = jobs.clone();
+    std::thread::spawn(move || hid::listen(|| _ = link.send(Job::Link)));
     std::thread::spawn(move || Worker { port: simulated(demo), stale: None, events, wake: Arc::new(wake), art: Arc::default() }.run(inbox));
     (jobs, outbox)
 }
@@ -82,19 +86,23 @@ impl Worker {
         self.refresh();
         loop {
             match jobs.recv_timeout(Duration::from_secs(2)) {
-                Ok(job) => self.job(job),
                 Err(RecvTimeoutError::Disconnected) => return,
-                Err(RecvTimeoutError::Timeout) if matches!(self.port, Some(Port::Sim(_))) => {}
-                Err(RecvTimeoutError::Timeout) => {
-                    // 插拔，鼠标刚才在休眠，或者等到了它重启
+                Ok(Job::Link) | Err(RecvTimeoutError::Timeout) if matches!(self.port, Some(Port::Sim(_))) => {}
+                Ok(job) if !matches!(job, Job::Link) => self.job(job),
+                heard => {
+                    // 插拔，鼠标刚才在休眠，接收器通知说它断开了，或者等到了它重启
                     let now = hid::fingerprint();
-                    if now != seen || (self.port.is_none() && !now.is_empty()) || self.restarted() {
+                    if now != seen || (self.port.is_none() && !now.is_empty()) || (heard.is_ok() && self.lost()) || self.restarted() {
                         seen = now;
                         self.refresh();
                     }
                 }
             }
         }
+    }
+
+    fn lost(&mut self) -> bool {
+        self.mouse().is_ok_and(|mut m| m.lost())
     }
 
     /// 无线连接时鼠标重启不会有插拔，只能看寄存器变没变。关机期间读不到，不算。
@@ -162,6 +170,7 @@ impl Worker {
     fn job(&mut self, job: Job) {
         let text = |e: Error| e.to_string();
         let result = match job {
+            Job::Link => return, // 在 run 里处理
             Job::Refresh => {
                 self.send(Msg::Busy("正在读取…"));
                 Ok(String::new()) // 有没有读到，标题栏会显示

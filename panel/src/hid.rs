@@ -77,13 +77,14 @@ pub fn discover() -> Vec<Hid> {
 
 impl Hid {
     /// access=0：鼠标集合被系统独占，但仍允许收发特征报告。
-    fn open(&self) -> Result<Handle> {
+    fn open(&self, access: u32) -> Result<Handle> {
         let share = FILE_SHARE_READ | FILE_SHARE_WRITE;
-        let h = unsafe { CreateFileW(self.path.as_ptr(), 0, share, null(), OPEN_EXISTING, 0, null_mut()) };
+        let h = unsafe { CreateFileW(self.path.as_ptr(), access, share, null(), OPEN_EXISTING, 0, null_mut()) };
         if h == INVALID_HANDLE_VALUE { Err(os_error()) } else { Ok(Handle(h)) }
     }
-    fn feature_len(&self) -> Option<u16> {
-        let h = self.open().ok()?;
+    /// 报告长度，以及这个接口会不会发 5 号报告（通知）
+    fn caps(&self) -> Option<(HIDP_CAPS, bool)> {
+        let h = self.open(0).ok()?;
         unsafe {
             let mut data = std::mem::zeroed();
             if HidD_GetPreparsedData(h.0, &mut data) == 0 {
@@ -91,9 +92,42 @@ impl Hid {
             }
             let mut caps: HIDP_CAPS = std::mem::zeroed();
             let status = HidP_GetCaps(data, &mut caps);
+            let mut r = vec![0; caps.InputReportByteLength as usize];
+            let notifies = HidP_InitializeReportForID(HidP_Input, 5, data, r.as_mut_ptr(), r.len() as u32) == HIDP_STATUS_SUCCESS;
             HidD_FreePreparsedData(data);
-            (status == HIDP_STATUS_SUCCESS).then_some(caps.FeatureReportByteLength)
+            (status == HIDP_STATUS_SUCCESS).then_some((caps, notifies))
         }
+    }
+    fn feature_len(&self) -> Option<u16> {
+        self.caps().map(|(caps, _)| caps.FeatureReportByteLength)
+    }
+    /// 打开发通知的接口，附带一块大小合适的缓冲
+    fn open_events(&self) -> Option<(Handle, Vec<u8>)> {
+        let (caps, _) = self.caps().filter(|c| c.1)?;
+        Some((self.open(GENERIC_READ).ok()?, vec![0; caps.InputReportByteLength as usize]))
+    }
+}
+
+/// 接收器发来的通知：5 号报告的 9 号事件是鼠标连上或断开
+fn is_link_event(r: &[u8]) -> bool {
+    r.starts_with(&[5, 9])
+}
+
+/// 鼠标连上或断开时，接收器会主动发通知，每收到一次就调用 `heard`。
+/// 刚开始听时也调用一次，补上之前没听到的；听不了时每两秒调用一次。不会返回，要放在单独的线程里。
+pub fn listen(heard: impl Fn()) -> ! {
+    loop {
+        let events = candidates().iter().filter(|h| h.pid == PID_RECEIVER).find_map(Hid::open_events);
+        heard();
+        if let Some((h, mut r)) = events {
+            // 一直等到下一条通知；拔掉接收器时会读失败
+            while unsafe { ReadFile(h.0, r.as_mut_ptr(), r.len() as u32, &mut 0, null_mut()) } != 0 {
+                if is_link_event(&r) {
+                    heard();
+                }
+            }
+        }
+        sleep(Duration::from_secs(2));
     }
 }
 
@@ -102,7 +136,7 @@ impl Link for Hid {
         self.pid == PID_WIRED
     }
     fn exchange(&mut self, req: &Report) -> Result<Args> {
-        let h = self.open()?;
+        let h = self.open(0)?;
         let mut last = Error::Timeout;
         for attempt in 0..if is_read(req) { 3 } else { 1 } {
             if unsafe { HidD_SetFeature(h.0, req.as_ptr().cast(), REPORT as u32) } == 0 {
@@ -130,5 +164,19 @@ impl Link for Hid {
             }
         }
         Err(last)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_link_event;
+
+    /// 真鼠标关机再开机时，接收器发来的几条通知
+    #[test]
+    fn link_events() {
+        assert!(is_link_event(&[5, 9, 2, 1, 0])); // 断开
+        assert!(is_link_event(&[5, 9, 3, 1, 0])); // 连上
+        assert!(!is_link_event(&[5, 2, 4, 0xB0, 4, 0xB0])); // 换 DPI
+        assert!(!is_link_event(&[5, 0x31, 0x91, 0, 0, 1])); // 电量
     }
 }

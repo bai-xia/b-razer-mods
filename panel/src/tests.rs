@@ -167,6 +167,18 @@ fn stock_firmware_has_no_slot() {
     assert_eq!(m.clear_slot(), Err(Error::Status(3)));
 }
 
+/// 关掉鼠标时接收器还插着，要靠问接收器才知道
+#[test]
+fn switched_off_mouse_is_noticed() {
+    for wired in [true, false] {
+        let mut sim = Sim::new(wired, false);
+        assert!(!Mouse(&mut sim).lost());
+        sim.off = true;
+        assert_eq!(Mouse(&mut sim).lost(), !wired);
+        assert_eq!(Mouse(&mut sim).info().err(), Some(Error::Asleep));
+    }
+}
+
 #[test]
 fn clear_slot_rescues() {
     let mut sim = Sim::new(true, true);

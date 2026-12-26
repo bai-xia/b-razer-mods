@@ -319,6 +319,14 @@ impl Mouse<'_> {
         self.0.exchange(&encode(TX_RECEIVER, class, cmd, args.len() as u8, args))
     }
 
+    /// 鼠标关机、休眠或离得太远。由接收器自己回答，不会吵醒鼠标；有线时看插拔就够了。
+    pub fn lost(&mut self) -> bool {
+        match self.receiver(0x00, 0xB8, &[0]) {
+            Ok(a) => a[0] == 0,
+            Err(e) => e == Error::Asleep, // 没应答之类的不算，免得偶尔一次读不到就当成断开
+        }
+    }
+
     pub fn info(&mut self) -> Result<Info> {
         let v = self.cmd(0x00, 0x87, &[0; 4])?;
         Ok(Info {
