@@ -27,3 +27,13 @@ test = false
 name = "deathadder-v3-pro"
 path = "src/payload/deathadder_v3_pro.rs"
 test = false
+
+[[bin]]
+name = "viper-v2-pro"
+path = "src/payload/viper_v2_pro.rs"
+test = false
+
+[[bin]]
+name = "deathadder-v2-pro"
+path = "src/payload/deathadder_v2_pro.rs"
+test = false

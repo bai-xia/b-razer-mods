@@ -1,5 +1,5 @@
-//! 毒蝰 V3 Pro、炼狱蝰蛇 V3 Pro、炼狱蝰蛇 V4 Pro 共用的逻辑。
-//! 三款的传感器寄存器一样，和毒蝰 V4 Pro 不同：没有依据说明直线修正和降 CPI 怎么开关，所以不碰；
+//! 毒蝰 V2 Pro、毒蝰 V3 Pro、炼狱蝰蛇 V3 Pro、炼狱蝰蛇 V4 Pro 共用的逻辑。
+//! 这几款的传感器寄存器一样，和毒蝰 V4 Pro 不同：没有依据说明直线修正和降 CPI 怎么开关，所以不碰；
 //! 原厂会按模式改落地平滑，所以只能选“跟随原厂”或固定一个值。
 //! 载荷要塞进七八百字节，写法处处迁就体积。
 use crate::{ACK, ARGS, BANK, BANK_MAX, Slot, Status, flag, op};
@@ -37,7 +37,7 @@ pub trait Board {
 
 /// 把 `bank` 里一个寄存器的 `mask` 那几位改成 `bits`，返回改之前的值；`mask` 是 0 就只读。最后总是切回 bank 0。
 #[inline(never)]
-fn edit(dev: &mut impl Board, bank: u8, reg: u8, mask: u8, bits: u8) -> u8 {
+pub(crate) fn edit(dev: &mut impl Board, bank: u8, reg: u8, mask: u8, bits: u8) -> u8 {
     dev.guard(|d| {
         let mut old = 0;
         if d.write(BANK, bank) {

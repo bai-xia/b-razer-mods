@@ -1,7 +1,7 @@
 use crate::{mouse::*, sim::Sim};
 use std::collections::BTreeMap;
 use vv4_firmware::stock::{self, Edits, Jump};
-use vv4_firmware::{Slot, flag, trio};
+use vv4_firmware::{Slot, dav2, flag, trio};
 
 /// 期望字节来自对两份独立客户端源码和原厂固件的比对，不是由被测代码算出来的。
 #[test]
@@ -41,18 +41,20 @@ impl Link for Flaky {
 
 #[test]
 fn dropped_reply_keeps_edits() {
-    let full = Mouse(&mut Sim::new(false, true)).settings();
-    let last = (&PRODUCTS[0], false, full.clone());
-    std::thread::scope(|s| {
-        for n in 1..70 {
-            let (full, last) = (&full, &last);
-            s.spawn(move || {
-                if let Ok(state) = crate::worker::read(&mut Flaky(Sim::new(false, true), n), Some(last)) {
-                    assert!(!state.settings.lacks(full), "第 {n} 条");
-                }
-            });
-        }
-    });
+    for product in [&PRODUCTS[0], &PRODUCTS[6]] {
+        let full = Mouse(&mut Sim::of(product, false, true)).settings();
+        let last = (product, false, full.clone());
+        std::thread::scope(|s| {
+            for n in 1..70 {
+                let (full, last) = (&full, &last);
+                s.spawn(move || {
+                    if let Ok(state) = crate::worker::read(&mut Flaky(Sim::of(product, false, true), n), Some(last)) {
+                        assert!(!state.settings.lacks(full) && state.info.profile == 1, "第 {n} 条");
+                    }
+                });
+            }
+        });
+    }
 }
 
 #[test]
@@ -130,8 +132,8 @@ fn apply_everything_and_read_back() {
 #[test]
 fn viper_v3_pro() {
     for wired in [true, false] {
-        let mut sim = Sim::new(wired, false);
-        (sim.product, sim.rate) = (&PRODUCTS[1], 8);
+        let mut sim = Sim::of(&PRODUCTS[1], wired, false);
+        sim.rate = 8;
         let mut m = Mouse(&mut sim);
         let info = m.info().unwrap();
         assert_eq!((info.product.name, info.max_rate, info.edition), ("Viper V3 Pro", if wired { 1000 } else { 8000 }, 0));
@@ -147,12 +149,11 @@ fn viper_v3_pro() {
     }
 }
 
-/// 另外三款的补丁：能存、能读、能关掉；毒蝰 V4 Pro 的设置写不进去
+/// 另外几款的补丁：能存、能读、能关掉；毒蝰 V4 Pro 的设置写不进去
 #[test]
 fn trio_slot() {
-    for product in PRODUCTS.iter().filter(|p| p.trio) {
-        let mut sim = Sim::new(false, true);
-        sim.product = product;
+    for product in PRODUCTS.iter().filter(|p| p.trio && !p.dav2()) {
+        let mut sim = Sim::of(product, false, true);
         let mut m = Mouse(&mut sim);
         assert_eq!(m.info().unwrap().version, vv4_firmware::VERSION);
         let now = m.settings();
@@ -168,6 +169,59 @@ fn trio_slot() {
         assert_eq!(m.settings().slot, Some(Slot::EMPTY));
         assert_eq!((sim.regs[&(6, 0x6B)] & 0x3F, sim.regs[&(13, 0x48)]), (32, 0xFD));
     }
+}
+
+/// DeathAdder V2 Pro 和别的几款不一样的地方：传感器设置、抬起高度、多出来的键、板载档案
+#[test]
+fn deathadder_v2_pro() {
+    let product = &PRODUCTS[6];
+    let mut sim = Sim::of(product, false, true);
+    sim.profile = 2;
+    let mut m = Mouse(&mut sim);
+    assert_eq!((m.info().unwrap().profile, m.info().unwrap().max_rate), (2, 1000));
+    let now = m.settings();
+    assert_eq!((now.slot, now.lod, now.buttons.as_ref().unwrap().len()), (Some(Slot::EMPTY), Some(Lod::Symmetric(1)), 10));
+
+    let mut want = Settings { rate: Some(500), lod: Some(Lod::Symmetric(2)), ..changed(&now) };
+    want.slot = Some(Slot { flags: dav2::FLAGS, ..dav2::STOCK });
+    want.buttons.as_mut().unwrap()[5..8].copy_from_slice(&[PROFILE_CYCLE, DPI_CYCLE, [1, 1, 1, 0, 0, 0, 0]]);
+    m.apply(&now, &want).unwrap();
+    assert_eq!(m.settings(), want);
+    let back = Settings { slot: Some(Slot::EMPTY), ..want.clone() };
+    m.apply(&want, &back).unwrap();
+    assert_eq!(m.settings(), back);
+    // 做不到的不写
+    for bad in [
+        Settings { slot: Some(trio::STOCK), ..back.clone() },
+        Settings { slot: Some(Slot { flags: flag::DOWNSHIFT, ..dav2::STOCK }), ..back.clone() },
+        Settings { lod: Some(Lod::Asymmetric { lift: 12, land: 11 }), ..back.clone() },
+    ] {
+        assert!(matches!(m.apply(&back, &bad), Err((_, Error::Invalid(_)))), "{bad:?}");
+    }
+    assert!(!sim.writes.iter().any(|w| (w.0, w.1) == (0x0B, 0x03)));
+    // 固件不查档案号，读到不对的就什么都不能写
+    for profile in [0, 6] {
+        sim.profile = profile;
+        sim.writes.clear();
+        assert!(Mouse(&mut sim).apply(&back, &want).is_err() && sim.writes.is_empty());
+    }
+
+    // 和按键多少不一样的鼠标互相导入，只有前五个键跟着走；换档案只有它能用
+    let other = Mouse(&mut Sim::new(true, true)).settings();
+    let mut file = other.clone();
+    file.buttons.as_mut().unwrap()[4] = [0; 7];
+    file.lod = Some(Lod::Asymmetric { lift: 12, land: 11 });
+    let mut draft = back.clone();
+    draft.import(&file, product);
+    let (keys, old) = (draft.buttons.unwrap(), back.buttons.as_ref().unwrap());
+    assert_eq!((keys[4], &keys[5..], draft.lod), ([0; 7], &old[5..], back.lod));
+    let mut file = back.clone();
+    file.buttons.as_mut().unwrap()[3] = PROFILE_CYCLE;
+    let mut draft = other.clone();
+    draft.import(&file, &PRODUCTS[0]);
+    draft.import(&Settings { buttons: Some(vec![]), ..Default::default() }, &PRODUCTS[0]); // 坏文件
+    let (keys, old) = (draft.buttons.unwrap(), other.buttons.as_ref().unwrap());
+    assert_eq!((keys[3], keys[4], &keys[5..]), (old[3], back.buttons.as_ref().unwrap()[4], &old[5..]));
 }
 
 #[test]
@@ -269,8 +323,8 @@ fn stock_firmware_has_no_slot() {
 /// 关掉鼠标时接收器还插着，要靠问接收器才知道
 #[test]
 fn switched_off_mouse_is_noticed() {
-    for wired in [true, false] {
-        let mut sim = Sim::new(wired, false);
+    for (wired, product) in [(true, 0), (false, 0), (false, 5), (false, 6)] {
+        let mut sim = Sim::of(&PRODUCTS[product], wired, false);
         assert!(!Mouse(&mut sim).lost());
         sim.off = true;
         assert_eq!(Mouse(&mut sim).lost(), !wired);
@@ -300,7 +354,7 @@ fn flash_messages() {
     assert_eq!(flash_result(stock, ours, stock, Some(true)), ok("1.04.01"));
     assert_eq!(flash_result(ours, ours, ours, Some(false)), Err("没查到刷入记录，当前是 v6.94.20".into()));
     assert_eq!(flash_result(ours, stock, stock, Some(false)), Err("没有刷入，仍是 v1.04.01".into()));
-    // 另外三款的更新器不写日志：版本没变就只说现在是什么
+    // 另外几款的更新器不写日志：版本没变就只说现在是什么
     assert_eq!(flash_result(ours, stock, ours, None), ok("6.94.20"));
     assert_eq!(flash_result(ours, ours, ours, None), Ok("当前固件 v6.94.20".into()));
     assert_eq!(flash_result(ours, stock, stock, None), Err("没有刷入，仍是 v1.04.01".into()));
@@ -443,10 +497,15 @@ impl Link for Emu {
     }
 }
 
-/// 另外三款：每种连接、原厂和打过补丁的，设置都能写进去、读回来、重启后还在。
+/// 另外几款：每种连接、原厂和打过补丁的，设置都能写进去、读回来、重启后还在。
 /// `limits` 是三种连接的 (面板列出的最高回报率, 固件实际接受的)。
 fn trio_end_to_end(product: &'static Product, limits: [(u32, u32); 3]) {
-    let tuned = Slot { flags: flag::SYNC_OFF | flag::SCAN_16K, deadzone: 0, land_a: trio::NO_SMOOTHING, land_b: trio::NO_SMOOTHING, ..trio::STOCK };
+    let mut tuned = Slot { flags: flag::SYNC_OFF | flag::SCAN_16K, deadzone: 0, land_a: trio::NO_SMOOTHING, land_b: trio::NO_SMOOTHING, ..trio::STOCK };
+    let mut lods = vec![Lod::Symmetric(0), Lod::Symmetric(2), Lod::Asymmetric { lift: 26, land: 25 }, Lod::Asymmetric { lift: 2, land: 1 }, Lod::Symmetric(1)];
+    if product.dav2() {
+        tuned = Slot { flags: dav2::FLAGS, ..dav2::STOCK };
+        lods.retain(|l| matches!(l, Lod::Symmetric(_)));
+    }
     for (link, (listed, max_rate)) in ["wired", "dongle", "wireless"].into_iter().zip(limits) {
         for patched in [false, true] {
             let case = format!("{} {link} {patched}", product.name);
@@ -461,6 +520,7 @@ fn trio_end_to_end(product: &'static Product, limits: [(u32, u32); 3]) {
             assert_eq!(now.dpi.as_ref().unwrap().stages.iter().map(|s| s.x).collect::<Vec<_>>(), [400, 800, 1600, 3200, 6400]);
             let mut want = changed(&now);
             want.rate = Some(if max_rate == 1000 { 500 } else { 4000 });
+            want.lod = want.lod.map(|l| if lods.contains(&Lod::Asymmetric { lift: 2, land: 1 }) { l } else { lods[1] });
             want.slot = patched.then_some(tuned);
             let done = m.apply(&now, &want).unwrap_or_else(|e| panic!("{case}: {e:?}"));
             assert_eq!(done.len(), 6 + 3 * product.tuning as usize + patched as usize, "{case} {done:?}");
@@ -470,7 +530,7 @@ fn trio_end_to_end(product: &'static Product, limits: [(u32, u32); 3]) {
                 let done = m.apply(&now, &Settings { rate: Some(hz), ..now.clone() });
                 assert_eq!(done.is_ok(), hz <= max_rate, "{case} {hz}: {done:?}");
             }
-            for lod in [Lod::Symmetric(0), Lod::Symmetric(2), Lod::Asymmetric { lift: 26, land: 25 }, Lod::Asymmetric { lift: 2, land: 1 }, Lod::Symmetric(1)] {
+            for &lod in &lods {
                 let now = m.settings();
                 m.apply(&now, &Settings { lod: Some(lod), ..now.clone() }).unwrap_or_else(|e| panic!("{case} {lod:?}: {e:?}"));
             }
@@ -481,9 +541,11 @@ fn trio_end_to_end(product: &'static Product, limits: [(u32, u32); 3]) {
             let after = m.settings();
             assert_eq!(after, Settings { curve: after.curve.clone(), ..before }, "{case}");
             if patched {
-                // 工厂测试命令让位给了载荷，只能回“不支持”；改寄存器的命令三款都没有
+                // 工厂测试命令让位给了载荷，只能回“不支持”；改寄存器的命令这几款都没有
                 let mut ask = |class, cmd, args: &[u8]| m.0.exchange(&encode(0x1F, class, cmd, args.len() as u8, args));
-                assert_eq!(ask(0xFE, 0x80, &[0]), Err(Error::Status(5)), "{case}");
+                if !product.dav2() {
+                    assert_eq!(ask(0xFE, 0x80, &[0]), Err(Error::Status(5)), "{case}");
+                }
                 assert_eq!(ask(0x0B, 0x86, &[1, 0, 0x40, 0]), Err(Error::Status(5)), "{case}");
                 m.apply(&after, &Settings { slot: Some(Slot::EMPTY), ..after.clone() }).unwrap();
                 emu.ok("reboot");
@@ -550,6 +612,9 @@ fn trio_hooks(product: &'static Product, s: Spots) {
             let mut m = Mouse(e);
             let now = m.settings();
             m.apply(&now, &Settings { lod: Some(lod), slot, ..now.clone() }).unwrap();
+        }
+        if slot.active() {
+            assert_eq!(ours.peek(s.mode), [0xFF], "{slot:?}"); // 保存后马上重配，不用等重启
         }
         for &(run, again) in s.runs {
             for e in [&mut stock, &mut ours] {
@@ -628,6 +693,142 @@ fn deathadder_v3_pro_hooks() {
         // 传感器复位、高速模式、睡醒。这款复位时原厂自己会让模式重配，到那时才重放设置
         runs: &[("20021840 0;2001498a 2001498e 320 320", false), ("2001238a 0", false), ("200227bc 200227c0", false)],
     });
+}
+
+#[test]
+#[ignore = "需要 UPDATERS 和 VV4_PYTHON"]
+fn viper_v2_pro_firmware() {
+    trio_end_to_end(&PRODUCTS[5], [(1000, 1000); 3]);
+}
+#[test]
+#[ignore = "需要 UPDATERS 和 VV4_PYTHON"]
+fn viper_v2_pro_hooks() {
+    use stock::viper_v2_pro::*;
+    trio_hooks(&PRODUCTS[5], Spots {
+        edits: &EDITS, select: SELECT, mode: CURRENT_MODE, link: LINK, plugged: 3, threshold: THRESHOLD, battery: BATTERY,
+        setup: Some((0x2000_3025, 0x80)),
+        // 传感器复位、高速模式、睡醒
+        runs: &[("2002d2f8 0", false), ("20021dfa 0", false), ("2002dd24 2002dd28", false)],
+    });
+}
+#[test]
+#[ignore = "需要 UPDATERS 和 VV4_PYTHON"]
+fn deathadder_v2_pro_firmware() {
+    trio_end_to_end(&PRODUCTS[6], [(1000, 1000); 3]);
+    // 换到第 2 个板载档案，改的就是第 2 个
+    let mut emu = Emu::new(&PRODUCTS[6], true, "wired");
+    let mut ask = |class, cmd, args: &[u8]| emu.exchange(&encode(0x1F, class, cmd, args.len() as u8, args)).unwrap();
+    ask(5, 2, &[2]);
+    ask(5, 4, &[2]);
+    let mut m = Mouse(&mut emu);
+    assert_eq!(m.info().unwrap().profile, 2);
+    let now = m.settings();
+    let want = Settings { rate: Some(500), lod: Some(Lod::Symmetric(2)), slot: Some(dav2::STOCK), ..changed(&now) };
+    m.apply(&now, &want).unwrap();
+    assert_eq!(m.settings(), want);
+    m.0.exchange(&encode(0x1F, 5, 4, 1, &[1])).unwrap();
+    let first = m.settings();
+    assert_eq!((&first.rate, &first.dpi, &first.buttons), (&now.rate, &now.dpi, &now.buttons));
+
+    // 读到一半、写到一半按了底部键，两个档案的设置都不能串
+    let to = |emu: &mut Emu, n| emu.exchange(&encode(0x1F, 5, 4, 1, &[n])).unwrap();
+    for n in 1..=30 {
+        to(&mut emu, 1);
+        let state = crate::worker::read(&mut Pressed(&mut emu, n), None).unwrap();
+        assert_eq!(state.settings, if state.info.profile == 1 { first.clone() } else { want.clone() }, "第 {n} 条");
+    }
+    let mine = Settings { rate: Some(250), ..changed(&first) };
+    let mine = Settings { lod: first.lod, dpi: Some(Dpi { active: 0, ..mine.dpi.unwrap() }), ..mine };
+    for n in 2..=20 {
+        to(&mut emu, 1);
+        let old = Mouse(&mut emu).settings();
+        let _ = Mouse(&mut Pressed(&mut emu, n)).apply(&old, if n % 2 == 0 { &mine } else { &first });
+        to(&mut emu, 2);
+        let second = Mouse(&mut emu).settings();
+        assert_eq!((second.dpi, second.buttons), (want.dpi.clone(), want.buttons.clone()), "第 {n} 条");
+    }
+}
+
+/// 第几条命令之前按一下 DeathAdder V2 Pro 的底部键，换到档案 2
+struct Pressed<'a>(&'a mut Emu, usize);
+impl Link for Pressed<'_> {
+    fn product(&self) -> &'static Product {
+        self.0.product
+    }
+    fn wired(&self) -> bool {
+        self.0.wired
+    }
+    fn exchange(&mut self, req: &Report) -> Result<Args> {
+        self.1 = self.1.wrapping_sub(1);
+        if self.1 == 0 {
+            self.0.exchange(&encode(0x1F, 5, 4, 1, &[2]))?;
+        }
+        self.0.exchange(req)
+    }
+}
+
+/// 挂钩点逐个跑一遍，和原厂比每一个传感器寄存器：没有设置时完全一样，有设置时只差设置的那几项。
+#[test]
+#[ignore = "需要 UPDATERS 和 VV4_PYTHON"]
+fn deathadder_v2_pro_hooks() {
+    use stock::deathadder_v2_pro::*;
+    const LINK: u32 = 0x2000_305C;
+    let mut stock = Emu::new(&PRODUCTS[6], false, "dongle");
+    let mut ours = Emu::new(&PRODUCTS[6], true, "dongle");
+    let regs_of = |e: &mut Emu| {
+        let mut regs = e.regs();
+        regs.entry((0, 0x56)).or_insert(0x0D); // 原厂从来不写它，这是芯片的初值
+        regs
+    };
+    let all = [flag::DISABLE_REST, flag::ANGLE_SNAP, flag::SCAN_16K, flag::SYNC_OFF, dav2::FLAGS];
+    let tuned = all.map(|flags| Slot { flags, ..dav2::STOCK });
+    for slot in [Slot::EMPTY, dav2::STOCK].into_iter().chain(tuned).chain([Slot::EMPTY]) {
+        let mut m = Mouse(&mut ours);
+        let now = m.settings();
+        m.apply(&now, &Settings { slot: Some(slot), ..now.clone() }).unwrap();
+        // 保存后马上生效，和重启后一样。进入休息的时间留着上次的，不比
+        let [saved, again] = ["regs", "reboot"].map(|run| {
+            stock.line(run); // 后面还要接着比，两边走一样的路
+            ours.line(run);
+            let mut regs = regs_of(&mut ours);
+            regs.retain(|k, _| !matches!(k, (0, 0x77..=0x7C)));
+            regs
+        });
+        assert_eq!(saved, again, "{slot:?}");
+        for link in [1, 4, 1] {
+            let has = |bit| slot.active() && slot.flags & bit != 0;
+            let fast = has(flag::SCAN_16K) && link == 1;
+            let swap = |run: &str, more: &str| if fast { format!("{run};{more}") } else { run.to_owned() };
+            for (name, run, same) in [
+                ("传感器复位", "4e2e4 0", swap("4e2e4 0", "28a88 0")),
+                ("换连接", "3c58c 3c590", swap("3c58c 3c590", "28a88 0")),
+                ("阈值是 0", "2bf10 2bf14", swap("2bf10 2bf14", "28a88 0")),
+                ("电量恢复", "2bf5e 2bf62", swap("2bf5e 2bf62", "28a88 0")),
+                ("睡前", "3c636 3c63a", if fast { "28b3c 0;3c636 3c63a".into() } else { "3c636 3c63a".into() }),
+                ("睡醒", "28910 0;3c9f8 3c9fc", swap("28910 0;3c9f8 3c9fc", "28a88 0")), // 先关掉 SPI，原厂睡着时是关的
+            ] {
+                if link == 4 && ["阈值是 0", "电量恢复"].contains(&name) {
+                    continue; // 插着线时走不到
+                }
+                for (e, runs) in [(&mut stock, same.as_str()), (&mut ours, run)] {
+                    e.poke(LINK, link);
+                    runs.split(';').for_each(|r| e.ok(&format!("run {r}")));
+                }
+                let mut want = regs_of(&mut stock);
+                if has(flag::DISABLE_REST) && name != "睡前" {
+                    *want.get_mut(&(0, 0x40)).unwrap() |= 0x80;
+                }
+                if has(flag::ANGLE_SNAP) {
+                    want.insert((0, 0x56), 0x8D);
+                }
+                if has(flag::SYNC_OFF) {
+                    *want.get_mut(&(13, 0x48)).unwrap() &= 0xFE;
+                }
+                assert_eq!(regs_of(&mut ours), want, "{name} {link} {slot:?}");
+                assert_eq!(ours.peek::<1>(CURRENT_MODE), stock.peek(CURRENT_MODE), "{name} {link} {slot:?}");
+            }
+        }
+    }
 }
 
 fn end_to_end(wired: bool, patched: bool) {

@@ -1,7 +1,7 @@
 //! 模拟鼠标：没有硬件时用于界面演示和协议测试。0B:86 直接跑真正的固件逻辑。
 use crate::mouse::*;
 use std::collections::HashMap;
-use vv4_firmware::{Device, Request, Sensor, Slot, apply, dispatch, handle, sync, trio};
+use vv4_firmware::{Device, Request, Sensor, Slot, apply, dav2, dispatch, handle, sync, trio};
 
 pub struct Sim {
     pub product: &'static Product,
@@ -19,7 +19,9 @@ pub struct Sim {
     threshold: [u8; 4],
     angle: [u8; 2],
     curve: (usize, Vec<u8>),
-    buttons: [Record; 8],
+    buttons: Vec<Record>,
+    /// 正在用的板载档案，只有 DeathAdder V2 Pro 会换；这里不分开存
+    pub profile: u8,
     /// 收到的写命令 (class, cmd, 首个参数)，测试用
     pub writes: Vec<(u8, u8, u8)>,
     /// 命中的写命令返回失败，测试用
@@ -30,15 +32,17 @@ pub struct Sim {
 
 impl Sim {
     pub fn new(wired: bool, hooked: bool) -> Self {
+        Self::of(&PRODUCTS[0], wired, hooked)
+    }
+    pub fn of(product: &'static Product, wired: bool, hooked: bool) -> Self {
         let mut dpi = [0; 80];
         dpi[..3].copy_from_slice(&[1, 3, 5]);
         for (i, v) in [400u16, 800, 1600, 3200, 6400].iter().enumerate() {
             let [h, l] = v.to_be_bytes();
             dpi[3 + 7 * i..10 + 7 * i].copy_from_slice(&[i as u8 + 1, h, l, h, l, h, l]);
         }
-        let click = |id| if id == 0x60 { DPI_CYCLE } else { [1, 1, id, 0, 0, 0, 0] };
         Sim {
-            product: &PRODUCTS[0],
+            product,
             wired,
             hook: hooked.then_some(Slot::EMPTY),
             // Mode A 结束时的寄存器
@@ -47,16 +51,17 @@ impl Sim {
                 ((24, 0x40), 0x41), ((24, 0x41), 0x11), ((24, 0x46), 0x80), ((6, 0x57), 0x64), ((6, 0x53), 2),
             ].into(),
             bank: 0,
-            rate: 1,
+            rate: if product.max_rate == 1000 { 8 } else { 1 },
             dpi,
-            lod: [1, 1, 10, 2],
+            lod: if product.dav2() { [0; 4] } else { [1, 1, 10, 2] },
             power: [1, 44, 77],
             leds: [1, 2, 3],
             dynamic: [0, 0],
             threshold: [0; 4],
             angle: [0; 2],
             curve: (0, vec![0; 1000]),
-            buttons: BUTTON_IDS.map(click),
+            buttons: product.stock_buttons(),
+            profile: 1,
             writes: vec![],
             fail: None,
             off: false,
@@ -65,6 +70,10 @@ impl Sim {
 
     /// 相当于重启鼠标：传感器按回报率重新进入原厂模式，再重放一遍自定义设置
     pub fn restart(&mut self) {
+        if self.product.dav2() {
+            self.regs.insert((13, 0x48), 0xDD); // 原厂选模式时会写
+            return dav2::replay(self);
+        }
         if self.product.trio {
             trio::replay(self);
             return;
@@ -102,7 +111,8 @@ impl Sim {
             return Err(4);
         }
         match (class, cmd) {
-            (0x00, 0xB8) => a[0] = !self.off as u8,
+            // 这两款的接收器还能配一个设备，占第二位；这里当它一直在线
+            (0x00, 0xB8) => a[0] = !self.off as u8 | (matches!(self.product.wired, 0x007C | 0x00A5) as u8) << 1,
             (0x00, 0x86) => a[..3].fill(0), // 黑色款
             (0x00, 0x87) => a[..3].copy_from_slice(&if self.hook.is_some() { vv4_firmware::VERSION } else { self.product.firmware.map_or([1, 0, 0], |f| f.stock) }),
             (0x00, 0x93) => a[..4].copy_from_slice(&[1, 4, 1, 0]),
@@ -113,15 +123,19 @@ impl Sim {
             (0x00, 0xC0) => a[1] = self.rate,
             (0x00, 0x40) => self.rate = a[1],
             (0x02, 0x84) => {
-                a[0] = 8;
-                a[1..9].copy_from_slice(&BUTTON_IDS);
+                let ids = self.product.button_ids();
+                a[0] = ids.len() as u8;
+                a[1..=ids.len()].copy_from_slice(ids);
             }
             (0x02, 0x8C | 0x0C) => {
-                let r = &mut self.buttons[BUTTON_IDS.iter().position(|&b| b == a[1]).expect("真固件会查表越界")];
+                assert_eq!(a[0], self.profile);
+                let r = &mut self.buttons[self.product.button_ids().iter().position(|&b| b == a[1]).expect("真固件会查表越界")];
                 if cmd == 0x0C { r.copy_from_slice(&a[3..10]) } else { a[3..10].copy_from_slice(r) }
             }
-            (0x04, 0x86) => a = self.dpi,
+            (0x04, _) if a[0] != self.profile => panic!("档案号不对"),
+            (0x04, 0x86) => a[1..].copy_from_slice(&self.dpi[1..]),
             (0x04, 0x06) => self.dpi = a,
+            (0x05, 0x84) if self.product.dav2() => a[0] = self.profile,
             (0x07, 0x80) => a[1] = 171,
             (0x07, 0x84) => a[1] = self.wired as u8,
             (0x07, 0x83) => a[..2].copy_from_slice(&self.power[..2]),
@@ -134,9 +148,12 @@ impl Sim {
             (0x0B, 0x03) => {}
             (0x0B, 0x8B) => a[2..4].copy_from_slice(&self.lod[..2]),
             (0x0B, 0x0B) => self.lod[..2].copy_from_slice(&a[2..4]),
-            (0x0B, 0x85) if self.product.wired == 0x00B6 => a[2..6].copy_from_slice(&[4, 0, self.lod[2], self.lod[3]]),
-            (0x0B, 0x85) => a[3..5].copy_from_slice(&self.lod[2..]),
-            (0x0B, 0x05) if self.lod[0] != 4 => return Err(3),
+            (0x0B, 0x85) => {
+                let at = self.product.lift_at();
+                a[2] = 4;
+                a[at..at + 2].copy_from_slice(&self.lod[2..]);
+            }
+            (0x0B, 0x05) if self.lod[0] != 4 || self.product.dav2() => return Err(3),
             (0x0B, 0x05) => self.lod[2..].copy_from_slice(&a[2..4]),
             (0x0B, 0x10..=0x14 | 0x90..=0x94) if !self.product.tuning => return Err(3),
             (0x0B, 0x90) => a[1] = self.dynamic[0],
@@ -166,6 +183,7 @@ impl Sim {
                     self.curve.0 += n;
                 }
             }
+            (0x0B, 0x86) if self.hook.is_some() && self.product.dav2() => dav2::handle(q[6], &mut a, self).map_err(|s| s as u8)?,
             (0x0B, 0x86) if self.hook.is_some() && self.product.trio => trio::handle(q[6], &mut a, self).map_err(|s| s as u8)?,
             (0x0B, 0x86) if self.hook.is_some() => {
                 handle(Request { cmd, len: q[6], args: &mut a }, self).map_err(|s| s as u8)?;
@@ -227,7 +245,9 @@ impl trio::Board for Sim {
         self.restart();
     }
     fn rest(&mut self) {
-        *self.regs.entry((0, 0x40)).or_default() &= 0x7F;
+        // DeathAdder V2 Pro 是恢复成开机时的样子，也就是关着
+        let bits = self.regs.entry((0, 0x40)).or_default();
+        *bits = *bits & 0x7F | (self.product.dav2() as u8) << 7;
     }
 }
 impl Device for Sim {

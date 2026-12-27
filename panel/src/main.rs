@@ -12,7 +12,7 @@ mod worker;
 use std::{fs, path::Path, process::ExitCode};
 
 const HELP: &str = "\
-b-razer-mods：雷蛇鼠标的固件补丁，以及官方调不了的设置，支持 Viper V4 Pro、Viper V3 Pro、DeathAdder V4 Pro、DeathAdder V3 Pro
+b-razer-mods：雷蛇鼠标的固件补丁，以及官方调不了的设置，支持 Viper V4 Pro、Viper V3 Pro、DeathAdder V4 Pro、DeathAdder V3 Pro、Viper V2 Pro、DeathAdder V2 Pro
 DeathAdder V4 Pro 碳纤维版还没有固件补丁，只能改基本设置
 
   b-razer-mods                               打开图形界面

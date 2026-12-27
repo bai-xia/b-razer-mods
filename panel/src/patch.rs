@@ -21,7 +21,7 @@ pub struct Firmware {
     zip: usize,
     pieces: Pieces,
     payload: &'static [u8],
-    /// 毒蝰 V4 Pro 的改法和另外三款不同，见 `patch_v4`
+    /// 毒蝰 V4 Pro 的改法和另外几款不同，见 `patch_v4`
     edits: Option<&'static Edits>,
 }
 
@@ -88,6 +88,30 @@ pub static DEATHADDER_V3_PRO: Firmware = Firmware {
     pieces: Pieces::Hex(5361),
     payload: payload!("deathadder-v3-pro"),
     edits: Some(&stock::deathadder_v3_pro::EDITS),
+};
+pub static VIPER_V2_PRO: Firmware = Firmware {
+    stem: "vv2",
+    url: "https://dl.razerzone.com/drivers/Viper%20V2%20Pro/win/ViperV2Pro_00A600A5_FirmwareUpdater_v2.01.01_r1.exe",
+    size: "4.4 MB",
+    stock: [2, 1, 1],
+    sha: "7960d9ea4ff60f59de92c632bd86a92aee5714c908bf75361323eb07f2467626",
+    image_sha: "640ac07964f9698f64c81281608d8c90eddff3b38c48238bf7ece73ed67c8acf",
+    zip: 0x1_FA3D,
+    pieces: Pieces::Hex(5378),
+    payload: payload!("viper-v2-pro"),
+    edits: Some(&stock::viper_v2_pro::EDITS),
+};
+pub static DEATHADDER_V2_PRO: Firmware = Firmware {
+    stem: "dav2",
+    url: "https://dl.razerzone.com/drivers/DeathAdderV2Pro/win/DeathAdderV2Pro_007D007C_FirmwareUpdater_v2.05.01_r1.exe",
+    size: "4.2 MB",
+    stock: [2, 5, 1],
+    sha: "945ea29e37e2b5a14550d12766b84dce73490427bb48800d1ba696d9d8182ab5",
+    image_sha: "f761e1c7a804d594cec628fc5d1fc7106d440dcef01ef20ec165a35bbedb6b0a",
+    zip: 0x1_FA3D,
+    pieces: Pieces::Hex(12520),
+    payload: payload!("deathadder-v2-pro"),
+    edits: Some(&stock::deathadder_v2_pro::EDITS),
 };
 
 // 官方更新器（自解压外壳）的固定布局；整个文件先过 SHA-256，所以可以直接用常量。
@@ -209,13 +233,16 @@ fn patch_v4(stock: &[u8], payload: &[u8]) -> Res<Image> {
     Ok(img)
 }
 
-/// 另外三款：载荷盖掉一个用不到的函数，长度不变
+/// 另外几款：载荷盖掉原厂用不到的一段，长度不变
 fn patch_in_place(stock: &[u8], payload: &[u8], e: &Edits) -> Res<Image> {
-    let entry = entries(payload, e.payload, e.room, e.hooks.len())?;
+    let count = e.hooks.iter().map(|h| h.entry + 1).max().unwrap();
+    let entry = entries(payload, e.payload, e.room, count)?;
     let mut img = Image { base: e.base, bytes: stock.to_vec(), touched: vec![] };
     let [major, minor, patch] = VERSION;
     img.replace(e.version.0, &e.version.1, &[major, minor, patch, 0])?;
-    img.replace(e.factory.0, &e.factory.1, &e.factory.2)?;
+    if let Some((at, old, new)) = &e.factory {
+        img.replace(*at, old, new)?;
+    }
     img.replace(e.payload, &e.head, payload)?;
     for h in e.hooks {
         let jump = |to: u32| match h.kind {
@@ -492,7 +519,7 @@ pub mod tests {
 
     /// 官方更新器有版权，不入库。UPDATERS 是放着它们的文件夹，文件名就是官网上的名字。
     pub fn updater(f: &Firmware) -> Vec<u8> {
-        let dir = std::env::var("UPDATERS").expect("设置 UPDATERS 为放着四个官方更新器的文件夹");
+        let dir = std::env::var("UPDATERS").expect("设置 UPDATERS 为放着各款官方更新器的文件夹");
         std::fs::read(std::path::Path::new(&dir).join(f.url.rsplit('/').next().unwrap())).unwrap()
     }
 
@@ -515,6 +542,16 @@ pub mod tests {
     #[ignore = "需要 UPDATERS"]
     fn deathadder_v3_pro_packages() {
         packages(&DEATHADDER_V3_PRO);
+    }
+    #[test]
+    #[ignore = "需要 UPDATERS"]
+    fn viper_v2_pro_packages() {
+        packages(&VIPER_V2_PRO);
+    }
+    #[test]
+    #[ignore = "需要 UPDATERS"]
+    fn deathadder_v2_pro_packages() {
+        packages(&DEATHADDER_V2_PRO);
     }
 
     fn packages(f: &'static Firmware) {

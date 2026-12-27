@@ -1,10 +1,11 @@
 //! 载荷的纯逻辑：命令解析、持久槽、传感器寄存器重放、模式重定向。
 //! 不含任何地址访问，因此宿主机能直接单测；硬件访问都在 `payload/`。
-//! 毒蝰 V4 Pro 的逻辑在这个文件，另外三款的在 `trio.rs`，命令格式一样。
+//! 毒蝰 V4 Pro 的逻辑在这个文件，炼狱蝰蛇 V2 Pro 的在 `dav2.rs`，其余几款的在 `trio.rs`，命令格式都一样。
 #![no_std]
 #[cfg(test)]
 extern crate std;
 
+pub mod dav2;
 pub mod stock;
 pub mod trio;
 

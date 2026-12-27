@@ -57,20 +57,38 @@ fn main() {
             ("stock_rest", REST),
         ]);
     }
+    macro_rules! nrf52 {
+        ($($name:literal $stock:ident)*) => { $({
+            use $stock::*;
+            link($name, EDITS.payload, EDITS.room, &[
+                ("sensor_write", SENSOR_WRITE),
+                ("sensor_read", SENSOR_READ),
+                ("stock_command", COMMAND),
+                ("finish_a", FINISH),
+                ("stock_wake", WAKE),
+                ("stock_select", SELECT),
+                ("fast_mode_0", FAST_MODE[0]),
+                ("fast_mode_1", FAST_MODE[1]),
+                ("save_mark", SAVE_MARK),
+                ("save_now", SAVE_NOW),
+                ("stock_rest", REST),
+            ]);
+        })* };
+    }
+    nrf52!("deathadder-v3-pro" deathadder_v3_pro "viper-v2-pro" viper_v2_pro);
     {
-        use deathadder_v3_pro::*;
-        link("deathadder-v3-pro", EDITS.payload, EDITS.room, &[
+        use deathadder_v2_pro::*;
+        link("deathadder-v2-pro", EDITS.payload, EDITS.room, &[
             ("sensor_write", SENSOR_WRITE),
             ("sensor_read", SENSOR_READ),
             ("stock_command", COMMAND),
-            ("finish_a", FINISH),
-            ("stock_wake", WAKE),
             ("stock_select", SELECT),
-            ("fast_mode_0", FAST_MODE[0]),
-            ("fast_mode_1", FAST_MODE[1]),
+            ("normal_mode", NORMAL_MODE),
+            ("fast_mode", FAST_MODE),
+            ("stock_rest", REST),
+            ("stock_wake", WAKE),
             ("save_mark", SAVE_MARK),
             ("save_now", SAVE_NOW),
-            ("stock_rest", REST),
         ]);
     }
     {

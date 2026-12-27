@@ -17,7 +17,7 @@ fn main() {
         .status()
         .expect("无法启动 cargo");
     assert!(ok.success(), "固件载荷编译失败；缺目标时执行 rustup target add thumbv7m-none-eabi");
-    for name in ["viper-v4-pro", "viper-v3-pro", "deathadder-v4-pro", "deathadder-v3-pro"] {
+    for name in ["viper-v4-pro", "viper-v3-pro", "deathadder-v4-pro", "deathadder-v3-pro", "viper-v2-pro", "deathadder-v2-pro"] {
         std::fs::copy(target.join("thumbv7m-none-eabi/payload").join(name), out.join(name).with_extension("bin")).unwrap();
     }
     // 测试按名字找控件要用调试信息，发布版不带

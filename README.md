@@ -11,6 +11,8 @@ Use at your own risk.
 - Viper V3 Pro
 - DeathAdder V4 Pro
 - DeathAdder V3 Pro
+- Viper V2 Pro
+- DeathAdder V2 Pro
 - DeathAdder V4 Pro Carbon Fiber Edition（没有固件补丁，因为我找不到这个的固件。）
 
 *只有Viper V4 Pro有过实机测试，因为我还没买别的，也有可能永远不会买了哈哈。*

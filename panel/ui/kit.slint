@@ -482,7 +482,8 @@ export component Select {
     in property <int> current: -1;
     in property <string> text: current >= 0 && current < items.length ? items[current].text : "";
     in property <bool> enabled: true;
-    out property <bool> hovered: ta.has-hover || ta.focused;
+    out property <bool> hovered: ta.has-hover;
+    out property <bool> held: ta.focused;
     callback picked(index: int);
     property <int> cursor;
     property <length> scroll;

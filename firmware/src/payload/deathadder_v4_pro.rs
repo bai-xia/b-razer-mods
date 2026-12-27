@@ -79,7 +79,7 @@ mod payload {
     }
 
     unsafe extern "C" fn command() {
-        if !answer(stock::REPORT, &mut Board) {
+        if !answer(stock::REPORT, |len, args| trio::handle(len, args, &mut Board)) {
             unsafe { stock_command() };
         }
     }

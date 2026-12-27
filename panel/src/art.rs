@@ -14,8 +14,8 @@ pub type Key = (u16, u8);
 
 /// 同一种外形的几张图共用的位置，单位毫米，从图的左上角量
 pub struct Shape {
-    /// 六个键的遮罩和引线落点，顺序同 `BUTTON_IDS`；最后一个是底部按键，在底面图上
-    keys: [(&'static [u8], [f32; 2]); 6],
+    /// 能改的键的遮罩和引线落点，顺序同 `Product::button_ids`；最后一个是底部按键，在底面图上
+    keys: &'static [(&'static [u8], [f32; 2])],
     /// 联名款的图案能印到的地方
     print: &'static [u8],
     /// 机身在俯视图里的位置，像素：左、上、宽、高
@@ -36,7 +36,7 @@ macro_rules! png {
 }
 macro_rules! keys {
     ($dir:literal, $left:expr, $right:expr, $wheel:expr, $back:expr, $front:expr, $dpi:expr) => {
-        [
+        &[
             (png!($dir, "/key-left"), $left), (png!($dir, "/key-right"), $right), (png!($dir, "/key-wheel"), $wheel),
             (png!($dir, "/key-back"), $back), (png!($dir, "/key-front"), $front), (png!($dir, "/key-dpi"), $dpi),
         ]
@@ -69,6 +69,25 @@ static DEATHADDER_V3: Shape = Shape {
     body: [66, 70, 404, 767],
     sensor: 77.3,
     edge: 76.2,
+};
+static VIPER_V2: Shape = Shape {
+    keys: keys!("viper-v2", [27.5, 40.0], [61.5, 35.0], [44.5, 34.7], [15.1, 80.5], [14.1, 63.3], [28.3, 76.0]),
+    print: png!("viper-v2/print"),
+    body: [69, 72, 396, 760],
+    sensor: 76.3,
+    edge: 75.2,
+};
+static DEATHADDER_V2: Shape = Shape {
+    keys: &[
+        (png!("deathadder-v2/key-left"), [26.5, 38.0]), (png!("deathadder-v2/key-right"), [62.0, 33.0]),
+        (png!("deathadder-v2/key-wheel"), [44.2, 35.0]), (png!("deathadder-v2/key-back"), [14.75, 77.0]),
+        (png!("deathadder-v2/key-front"), [13.95, 56.0]), (png!("deathadder-v2/key-up"), [44.2, 57.5]),
+        (png!("deathadder-v2/key-down"), [44.2, 67.2]), (png!("deathadder-v2/key-profile"), [62.55, 89.8]),
+    ],
+    print: png!("deathadder-v2/print"),
+    body: [50, 73, 435, 761],
+    sensor: 71.4,
+    edge: 75.5,
 };
 
 macro_rules! looks {
@@ -116,6 +135,15 @@ static LOOKS: &[Look] = looks! {
     0x00EF DEATHADDER_V4 "deathadder-cf" {
         0 "carbon" "carbon",
     }
+    0x00A5 VIPER_V2 "viper-v2" {
+        0 "black" "black",
+        128 "white" "white",
+        130 "pubg" "black",
+    }
+    0x007C DEATHADDER_V2 "deathadder-v2" {
+        0 "black" "black",
+        128 "genshin" "black",
+    }
 };
 
 pub fn look(key: Key) -> &'static Look {
@@ -157,7 +185,7 @@ pub struct Art {
     whole: u32,
 }
 
-static ARTS: [Art; 14] = [
+static ARTS: [Art; 16] = [
     Art {
         key: (0x00E5, 131), // Faker
         url: "https://www.razer.com/newsroom/wp-content/uploads/2026/12/Faker-Collection-3.jpg",
@@ -254,6 +282,20 @@ static ARTS: [Art; 14] = [
         url: "https://medias-p1.phoenix.razer.com/sys-master-phoenix-images-container/hdd/h40/10519770267678/261029-dae-v4-pro-evangelion-1500x1000-1.jpg",
         sha: "2e539834dce9714b201112e42966316c7425d7da7aa67e993961552f0914b026",
         body: [573.2, 161.3, 353.2, 668.5],
+        whole: u32::MAX,
+    },
+    Art {
+        key: (0x00A5, 130), // PUBG
+        url: "https://apps.razer.com/synapse/products/165/ui/165_130/PluginImages/165_130_0_dashboard3x.png",
+        sha: "1e15e75048bfd11a9f260d4c2b67e5d342ac44ef2c5c0a530f068c7286409891",
+        body: [293.2, 56.0, 161.8, 310.8],
+        whole: u32::MAX,
+    },
+    Art {
+        key: (0x007C, 128), // 原神
+        url: "https://apps.razer.com/synapse/products/124/ui/124_128/PluginImages/124_128_0_dashboard3x.png",
+        sha: "78fc2bfb579342aee20f3f6c5959ab2459d8cf6cc34239996fdbc659be67bead",
+        body: [289.0, 59.0, 174.0, 303.0],
         whole: u32::MAX,
     },
 ];
@@ -385,6 +427,15 @@ mod tests {
         assert_eq!(at(&keys, 200, 430)[3], 255, "主键要一直盖到后沿");
         assert_eq!(at(&keys, 380, 436)[3], 0, "尾部仍然只取金色");
         assert_eq!(at(&keys, 267, 420)[3], 0, "两个主键之间的缝要空着");
+    }
+
+    /// 每个能改的键在图上都有位置
+    #[test]
+    fn every_key_is_drawn() {
+        for p in &crate::mouse::PRODUCTS {
+            assert_eq!(look((p.wired, 0)).key.0, p.wired, "{}", p.name);
+            assert_eq!(look((p.wired, 0)).shape.keys.len(), crate::mouse::editable(&p.stock_buttons()), "{}", p.name);
+        }
     }
 
     #[test]

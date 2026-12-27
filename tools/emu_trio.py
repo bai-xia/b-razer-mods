@@ -1,7 +1,7 @@
-"""在模拟器里跑 Viper V3 Pro、DeathAdder V3 Pro、DeathAdder V4 Pro 的鼠标固件，原厂的和打过补丁的都行。给 Rust 集成测试用。
+"""在模拟器里跑 Viper V4 Pro 以外几款的鼠标固件，原厂的和打过补丁的都行。给 Rust 集成测试用。
 
 用法：python tools/emu_trio.py <鼠标固件.bin> --serve wired|dongle|wireless
-dongle 最高 1000 Hz，wireless 最高 8000 Hz。每行读一条，回一行：
+dongle 最高 1000 Hz，wireless 最高 8000 Hz（两款 V2 Pro 只到 1000）。每行读一条，回一行：
   91 字节报文（十六进制）        交给固件处理，回应答
   reboot                        存盘、重启
   run <起> <止> [r0 r1 …]       从某处跑到某处，止是 0 就跑到函数返回
@@ -12,13 +12,14 @@ dongle 最高 1000 Hz，wireless 最高 8000 Hz。每行读一条，回一行：
 import struct
 import sys
 
-from unicorn import (UC_ARCH_ARM, UC_HOOK_CODE, UC_HOOK_MEM_READ, UC_HOOK_MEM_WRITE, UC_MEM_READ, UC_MODE_MCLASS,
-                     UC_MODE_THUMB, Uc)
-from unicorn.arm_const import (UC_ARM_REG_BASEPRI, UC_ARM_REG_LR, UC_ARM_REG_PC, UC_ARM_REG_R0, UC_ARM_REG_R1,
-                               UC_ARM_REG_R2, UC_ARM_REG_R3, UC_ARM_REG_SP, UC_CPU_ARM_CORTEX_M4, UC_CPU_ARM_CORTEX_M33)
+from unicorn import (UC_ARCH_ARM, UC_HOOK_CODE, UC_HOOK_INTR, UC_HOOK_MEM_READ, UC_HOOK_MEM_WRITE, UC_MEM_READ,
+                     UC_MODE_MCLASS, UC_MODE_THUMB, Uc)
+from unicorn.arm_const import (UC_ARM_REG_BASEPRI, UC_ARM_REG_LR, UC_ARM_REG_PC, UC_ARM_REG_PRIMASK, UC_ARM_REG_R0,
+                               UC_ARM_REG_R1, UC_ARM_REG_R2, UC_ARM_REG_R3, UC_ARM_REG_SP, UC_CPU_ARM_CORTEX_M4,
+                               UC_CPU_ARM_CORTEX_M33)
 
 ARGS = UC_ARM_REG_R0, UC_ARM_REG_R1, UC_ARM_REG_R2, UC_ARM_REG_R3
-STACK = 0x1000  # 主循环的栈，三款都不小于这么多
+STACK = 0x1000  # 主循环的栈，每款都不小于这么多
 
 
 class Mouse:
@@ -44,7 +45,7 @@ class Mouse:
         s = hi >> 10 & 1
         far = s << 24 | (lo >> 13 & 1 ^ s ^ 1) << 23 | (lo >> 11 & 1 ^ s ^ 1) << 22 | (hi & 0x3FF) << 12 | (lo & 0x7FF) << 1
         if hi >> 11 != 0x1E or back + far - (s << 25) == at:
-            self.fault = "载荷没有保护就读写传感器"
+            self.fault = "载荷读写传感器时，中断没有按要求开关"
             uc.emu_stop()
 
     def run(self, start, stop=0, *args):
@@ -96,7 +97,7 @@ class Mouse:
 
 
 class Nrf52(Mouse):
-    """V3 两款：nRF52840，传感器挂在 SPIM3 上，设置直接写内部 Flash。"""
+    """V2、V3 几款：nRF52840，传感器挂在 SPIM3 上，设置直接写内部 Flash。"""
     CPU, STOP = UC_CPU_ARM_CORTEX_M4, 0xF0000
     MEMORY = [(0, 0x100000), (0x10000000, 0x2000), (0x20000000, 0x40000), (0x40000000, 0x80000),
               (0x50000000, 0x10000), (0xE0000000, 0x100000)]
@@ -181,7 +182,7 @@ class ViperV3Pro(Nrf52):
 
 
 class DeathAdderV3Pro(Nrf52):
-    CHIP = 0x53
+    CHIP, IMAGE = 0x53, 0x20010000
     RESET, MAIN = 0x20010200, 0x2001ABCC # 启动代码：搬 .data、清 .bss；跑到 main 为止
     PAYLOAD, SENSOR, MASK = (0x2001FC44, 708), (0x200221DC, 0x20022174), 0xA0
     DISPATCH, LOAD, SAVE = 0x2001F55C, 0x2001A480, 0x200203A4
@@ -193,7 +194,7 @@ class DeathAdderV3Pro(Nrf52):
 
     def boot(self):
         uc = self.uc
-        uc.mem_write(0x20010000, self.image)
+        uc.mem_write(self.IMAGE, self.image)
         self.attach()
         self.run(self.RESET, self.MAIN)
         self.run(self.LOAD)
@@ -204,6 +205,62 @@ class DeathAdderV3Pro(Nrf52):
     def after_command(self):            # 主循环接着做的两件事：收尾抬起高度命令，把新 DPI 写进传感器
         self.run(self.LOOP_LOD)
         self.run(self.LOOP_DPI, 0, 1)
+
+
+class ViperV2Pro(DeathAdderV3Pro):
+    IMAGE, RESET, MAIN = 0x26000, 0x26200, 0x20028228
+    PAYLOAD, SENSOR = (0x2002B7DC, 708), (0x2002D7F4, 0x2002D78C)
+    DISPATCH, LOAD, SAVE = 0x2002B0F4, 0x20027C88, 0x2002BF3C
+    LOD_BOOT, LOOP_LOD, LOOP_DPI = 0x200208D0, 0x2002830C, 0x200278F4
+    PENDING, REPORT = 0x20003048, 0x20003594
+    LINK, HUB, BATTERY = 0x20003050, 0x20003051, 0x200030DE
+    DIRTY, SAVE_DELAY, SPI_DONE = 0x20003042, 0x2000304A, 0x20003315
+
+
+class DeathAdderV2Pro(Nrf52):
+    """传感器读写由脚本顶替。"""
+    CHIP, SENSOR = 0, ()
+    RESET, MAIN = 0x26200, 0x26208
+    PAYLOAD = 0x55018, 1976
+    SENSOR_WRITE, SENSOR_READ = 0x507E4, 0x50790
+    DISPATCH, LOAD, KEYS, SAVE = 0x4944C, 0x3A168, 0x3A0C0, 0x4A738  # KEYS 把当前档案的按键装进生效的表
+    SENSOR_INIT = 0x4E2E4
+    LOOP = 0x3BE2C, 0x26888, 0x395E8     # 主循环接着做的：抬起高度命令的两步收尾、把新 DPI 写进传感器
+    PENDING, REPORT, LINK = 0x20003081, 0x20003B64, 0x2000305C  # 1 无线 4 USB
+    DIRTY, SAVE_DELAY = 0x20003059, 0x2000305A
+    SETTINGS = 0x8A000, 0x6000
+
+    def boot(self):
+        uc = self.uc
+        uc.mem_write(0x26000, self.image)
+        self.attach()
+        uc.hook_add(UC_HOOK_INTR, lambda uc, *_: uc.reg_write(UC_ARM_REG_R0, 0))  # 蓝牙协议栈的调用都算成功
+        for at in self.SENSOR_WRITE, self.SENSOR_READ:
+            uc.hook_add(UC_HOOK_CODE, self.stub, begin=at, end=at)
+        self.sensor[0, 0x6C] = 0x80      # 初始化时等它就绪
+        self.run(self.RESET, self.MAIN)
+        self.run(self.LOAD)
+        self.run(self.KEYS)
+        uc.mem_write(self.LINK, bytes([4 if self.link == "wired" else 1]))
+        self.run(self.SENSOR_INIT)
+        self.after_command()
+
+    def stub(self, uc, at, *_):
+        self.check_guard(uc, at)
+        reg, val = uc.reg_read(UC_ARM_REG_R0) & 0x7F, uc.reg_read(UC_ARM_REG_R1) & 0xFF
+        if at == self.SENSOR_WRITE:
+            self.write(reg, val)
+        else:
+            uc.reg_write(UC_ARM_REG_R0, self.sensor.get((self.bank, reg), 0))
+        uc.reg_write(UC_ARM_REG_PC, uc.reg_read(UC_ARM_REG_LR))
+
+    def guarded(self):
+        """这款正相反：读写要等中断，关着中断会一直等下去。"""
+        return self.uc.reg_read(UC_ARM_REG_PRIMASK) == self.uc.reg_read(UC_ARM_REG_BASEPRI) == 0
+
+    def after_command(self):
+        for f in self.LOOP:
+            self.run(f, 0, 1)
 
 
 class DeathAdderV4Pro(Mouse):
@@ -278,12 +335,13 @@ class DeathAdderV4Pro(Mouse):
         return self.store
 
 
-MODELS = {0x103DD: ViperV3Pro, 0x200103DD: DeathAdderV3Pro, 0x0E089DB9: DeathAdderV4Pro}  # 按复位向量认型号
+MODELS = {0x200069C8: ViperV3Pro, 0x20004B58: DeathAdderV3Pro, 0x23013B40: DeathAdderV4Pro,
+          0x20007B58: ViperV2Pro, 0x2000FD28: DeathAdderV2Pro}  # 按栈顶认型号
 
 if __name__ == "__main__":
     sys.stdout.reconfigure(encoding="utf-8")
     image = open(sys.argv[1], "rb").read()
-    mouse = MODELS[struct.unpack_from("<I", image, 4)[0]](image, sys.argv[3])
+    mouse = MODELS[struct.unpack_from("<I", image)[0]](image, sys.argv[3])
     for line in sys.stdin:
         try:
             mouse, reply = mouse.serve(line)

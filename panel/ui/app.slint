@@ -24,7 +24,8 @@ export struct KeyInfo {
 export global S {
     in-out property <int> page;         // 0 传感器 1 固件 2 性能 3 动态灵敏度 4 按键
     in property <string> model;
-    in property <bool> trio;            // Viper V4 Pro 以外的三款：能调的传感器设置少一些，补丁没在真鼠标上试过
+    in property <bool> trio;            // Viper V4 Pro 以外有补丁的几款：能调的传感器设置少一些，补丁没在真鼠标上试过
+    in property <bool> dav2;            // DeathAdder V2 Pro：又少一些，按键多两个
     in property <bool> tuning: true;    // 有旋转角度和动态灵敏度
     in property <bool> three-leds: true;
     in property <int> max-dpi: 50000;
@@ -36,7 +37,7 @@ export global S {
     in property <image> top;
     in property <image> under;
     in property <image> art;            // 联名款的图案，和机身图一样大；下载好才有
-    in property <[Spot]> spots;         // 六个键在图上的位置，最后一个在底面图上
+    in property <[Spot]> spots;         // 每个键在图上的位置，最后一个在底面图上
     in property <float> sensor;         // 底面图上传感器的高度，毫米
     in property <float> under-edge;     // 底面图上，引线接上的那一行（85 毫米处）机身的右边缘，毫米
     in property <bool> wired;
@@ -91,7 +92,7 @@ export global S {
     in property <string> scan-was;
     in property <int> deadzone;
     in property <int> landing;
-    in property <bool> smooth;          // 另外三款的落地平滑只有开和关
+    in property <bool> smooth;          // 另外几款的落地平滑只有开和关
     out property <string> landing-tip: trio && tuning ? "DPI 超过 4000 时，抬起再放下后的平滑" : "抬起再放下后，开头一段的平滑";
     in property <bool> rest;
     in property <bool> downshift;
@@ -419,6 +420,7 @@ component Performance inherits Scroll {
                     Rectangle {
                         height: 16px;
                         for v in [100, 400, 1600, 6400, 25600]: Text {
+                            visible: v <= S.max-dpi;
                             x: max(0px, (S.split ? 20px : 0px) + 8px + (parent.width - 16px - (S.split ? 20px : 0px)) * ln(v / 100) / ln(S.max-dpi / 100) - self.width / 2);
                             text: v;
                             font-size: 12px;
@@ -456,10 +458,15 @@ component Performance inherits Scroll {
                 revert => { S.revert(Item.lod); }
                 if S.has-lod: Segments {
                     label: "抬起高度";
-                    items: ["低", "中", "高", "分别设置"];
+                    items: S.dav2 ? ["低", "中", "高"] : ["低", "中", "高", "分别设置"];
                     current: S.lod;
                     enabled: S.ready;
                     picked(i) => { S.set(Item.lod, i, 0); }
+                }
+                if S.has-lod && S.dav2 && S.lod != 1: HorizontalLayout {
+                    spacing: 16px;
+                    Hint { text: "关机或放上充电底座后会变回“中”"; vertical-alignment: center; horizontal-stretch: 1; }
+                    VerticalLayout { alignment: center; Button { text: "重新生效"; enabled: S.ready && S.lod-saved; clicked => { S.act(Act.reapply, 0); } } }
                 }
                 if S.lod == 3: VerticalLayout {
                     spacing: 6px;
@@ -583,7 +590,7 @@ component Sensor inherits Scroll {
                     title: "静止时";
                     was: S.still-was;
                     revert => { S.revert(Item.deadzone); }
-                    Line {
+                    if !S.dav2: Line {
                         label-width: 190px;
                         title: "静止死区";
                         tip: "停住后要移动多少才有反应";
@@ -606,14 +613,14 @@ component Sensor inherits Scroll {
                     title: "移动时";
                     was: S.motion-was;
                     revert => { S.revert(Item.landing); }
-                    Line {
+                    if !S.dav2: Line {
                         label-width: S.trio ? 0 : 190px;
                         title: "落地平滑";
                         tip: S.landing-tip;
                         if S.trio: Switch { label: "落地平滑"; on: S.smooth; enabled: S.ready; changed(v) => { S.set(Item.landing, 0, v ? 1 : 0); } }
                         if !S.trio: Dial { label: "落地平滑"; lo: 0; hi: 32; from: 32; stock: 32; value: S.landing; changed(v) => { S.set(Item.landing, 0, v); } }
                     }
-                    if !S.trio: Line {
+                    if !S.trio || S.dav2: Line {
                         title: "直线修正";
                         tip: "把接近水平或竖直的移动拉直";
                         Switch { label: "直线修正"; on: S.snap; enabled: S.ready; changed(v) => { S.set(Item.snap, 0, v ? 1 : 0); } }
@@ -623,7 +630,7 @@ component Sensor inherits Scroll {
             Card {
                 Group {
                     title: S.trio ? "扫描率" : "扫描率（Hz）";
-                    tip: S.trio ? "传感器每秒采样的次数，越高越耗电。插线时本来就是最高，低电量时不生效" : "传感器每秒采样的次数，越高越耗电";
+                    tip: S.trio ? "传感器每秒采样的次数，越高越耗电。插线时本来就是最高，低电量时不生效\{S.dav2 ? "；选“始终最高”后休息模式不起作用" : ""}" : "传感器每秒采样的次数，越高越耗电";
                     was: S.scan-was;
                     revert => { S.revert(Item.scan); }
                     Segments { label: "扫描率"; items: S.trio ? ["跟随回报率", "始终最高"] : ["跟随回报率", "至少 4000", "固定 8000", "固定 16000"]; current: S.scan; enabled: S.ready; picked(i) => { S.set(Item.scan, i, 0); } }
@@ -656,7 +663,13 @@ component Offer inherits Scroll {
             horizontal-stretch: 1;
             Text { text: "打补丁后能多调的设置"; font-size: 16px; font-weight: 700; color: T.text; }
             VerticalLayout {
-                for row[i] in S.trio ? [
+                for row[i] in S.dav2 ? [
+                    { name: "", hint: "", stock: "原厂", ours: "补丁" },
+                    { name: "休息模式", hint: "鼠标不动时减少采样，省电", stock: "睡醒后开", ours: "可一直关" },
+                    { name: "直线修正", hint: "把接近水平或竖直的移动拉直", stock: "关", ours: "可开" },
+                    { name: "扫描率", hint: "传感器每秒采样的次数", stock: "跟随回报率", ours: "可始终最高" },
+                    { name: "帧同步", hint: "让传感器采样和回报对齐", stock: "开", ours: "可关" },
+                ] : S.trio ? [
                     { name: "", hint: "", stock: "原厂", ours: "补丁" },
                     { name: "静止死区", hint: "停住后要移动多少才有反应", stock: "32", ours: "0 到 63" },
                     { name: "休息模式", hint: "鼠标不动时减少采样，省电", stock: "关", ours: "可开" },
@@ -877,13 +890,15 @@ component Dynamic inherits Scroll {
 // 一个键：名字、动作，键盘按键时多一行组合键
 component KeyField {
     in property <int> index;
+    in property <length> gap;
     property <KeyInfo> k: S.keys[index];
     out property <bool> hot: area.has-hover || pick.hovered;
+    out property <bool> held: pick.held;
     height: 116px;
     area := TouchArea { height: 66px; y: 0; }
     VerticalLayout {
         alignment: start;
-        spacing: 7px;
+        spacing: gap;
         HorizontalLayout {
             height: 20px;
             spacing: 8px;
@@ -974,14 +989,24 @@ component Keys inherits Scroll {
         x: T.gutter(root.width);
         y: 0;
         width: root.width - 2 * self.x;
-        height: max(482px, root.height - 20px);
+        height: max(four ? 580px : 482px, root.height - 20px);
         background: T.card;
         border-radius: 10px;
         border-width: 1px;
         border-color: T.dark ? transparent : T.line;
+        property <int> hot: -1;                 // 正指着的键
+        property <int> held: -1;                // 设置框握着焦点的键
+        changed four => { hot = -1; held = -1; }            // 设置框会重建，旧的不会发“离开”
+        property <int> last: max(0, S.spots.length - 1);    // 底部按键，在底面图上
+        property <bool> four: S.keys.length == 8;           // 每边四个，否则三个
+        // 先左边从上往下，再右边
+        property <[int]> order: four ? [0, 2, 4, 3, 1, 5, 6, 7] : [0, 4, 3, 1, 2, 5];
+        property <int> half: four ? 4 : 3;
+        property <length> gap: four ? 4px : 7px;            // 设置框里各行的间距
+        property <length> pin: 37px + gap;                  // 引线接在下拉框的中间
         property <float> fit: min(self.height / 500px, (self.width - 430px) / 374px).clamp(0.9, 1.4);
         property <length> k: 3.1px * fit;       // 正面图每毫米
-        property <length> k2: 1.55px * fit;     // 底面图每毫米
+        property <length> k2: (four ? 1.3px : 1.55px) * fit;    // 底面图每毫米
         property <length> art: 374px * fit;     // 两张图连同引线占的宽度
         property <length> side: ((self.width - 48px - art) / 2).clamp(150px, 270px);
         property <length> left: (self.width - 2 * side - art) / 2;
@@ -989,56 +1014,47 @@ component Keys inherits Scroll {
         property <length> mid: left + side + 33px * fit + 32 * k;
         property <length> top-x: mid - 44.5 * k;
         property <length> top-y: (self.height - 151.1 * k) / 2;
-        property <length> step: (self.height - 194px) / 2;
-        property <length> row1: 24px;
-        property <length> row2: row1 + step;
-        property <length> row3: row2 + step;
         property <length> under-x: mid + 32 * k + 20px * fit - 12.5 * k2;
-        property <length> under-y: row3 + 44px - 85 * k2;
-        pure function px(i: int) -> length { return top-x + S.spots[i].dot-x * k; }
-        pure function py(i: int) -> length { return top-y + S.spots[i].dot-y * k; }
+        property <length> under-y: line(half - 1) + pin - 85 * k2;
+        pure function line(n: int) -> length { return 24px + mod(n, half) * (self.height - (four ? 175px : 194px)) / (half - 1); }
+        pure function px(i: int) -> length { return i == last ? under-x + S.spots[i].dot-x * k2 : top-x + S.spots[i].dot-x * k; }
+        pure function py(i: int) -> length { return i == last ? under-y + S.spots[i].dot-y * k2 : top-y + S.spots[i].dot-y * k; }
+        pure function lit(i: int) -> bool { return hot == i || held == i; }
+        function point(i: int, on: bool) {
+            if (on) { hot = i; } else if (hot == i) { hot = -1; }
+        }
 
         TopShot {
             k: board.k;
             x: board.top-x;
             y: board.top-y;
-            Mask { source: S.spots[0].mask; hot: f0.hot || t0.has-hover; changed-key: S.keys[0].was != ""; }
-            Mask { source: S.spots[1].mask; hot: f1.hot || t1.has-hover; changed-key: S.keys[1].was != ""; }
-            Mask { source: S.spots[2].mask; hot: f2.hot || t2.has-hover; changed-key: S.keys[2].was != ""; }
-            Mask { source: S.spots[3].mask; hot: f3.hot || t3.has-hover; changed-key: S.keys[3].was != ""; }
-            Mask { source: S.spots[4].mask; hot: f4.hot || t4.has-hover; changed-key: S.keys[4].was != ""; }
-            t0 := KeyArea { s: S.spots[0]; k: board.k; }
-            t1 := KeyArea { s: S.spots[1]; k: board.k; }
-            t2 := KeyArea { s: S.spots[2]; k: board.k; }
-            t4 := KeyArea { s: S.spots[4]; k: board.k; }
-            t3 := KeyArea { s: S.spots[3]; k: board.k; }
+            for i in board.last: Mask { source: S.spots[i].mask; hot: board.lit(i); changed-key: S.keys[i].was != ""; }
+            for i in board.last: KeyArea { s: S.spots[i]; k: board.k; changed has-hover => { board.point(i, self.has-hover); } }
         }
         UnderShot {
             k: board.k2;
             x: board.under-x;
             y: board.under-y;
-            Mask { source: S.spots[5].mask; hot: f5.hot || t5.has-hover; changed-key: S.keys[5].was != ""; opacity: self.hot ? 0.8 : self.changed-key ? 0.6 : 0; }
-            t5 := KeyArea { s: S.spots[5]; k: board.k2; }
+            Mask { source: S.spots[board.last].mask; hot: board.lit(board.last); changed-key: S.keys[board.last].was != ""; opacity: self.hot ? 0.8 : self.changed-key ? 0.6 : 0; }
+            KeyArea { s: S.spots[board.last]; k: board.k2; changed has-hover => { board.point(board.last, self.has-hover); } }
         }
-        Lead { hot: f0.hot || t0.has-hover; x0: board.px(0); y0: board.py(0); x1: board.left + board.side; y1: board.row1 + 44px; }
-        Lead { hot: f4.hot || t4.has-hover; x0: board.px(4); y0: board.py(4); x1: board.left + board.side; y1: board.row2 + 44px; }
-        Lead { hot: f3.hot || t3.has-hover; x0: board.px(3); y0: board.py(3); x1: board.left + board.side; y1: board.row3 + 44px; }
-        Lead { hot: f1.hot || t1.has-hover; x0: board.px(1); y0: board.py(1); x1: board.right; y1: board.row1 + 44px; }
-        Lead { hot: f2.hot || t2.has-hover; x0: board.px(2); y0: board.py(2); x1: board.right; y1: board.row2 + 44px; }
-        Lead { hot: f5.hot || t5.has-hover; x0: board.under-x + S.under-edge * board.k2; y0: board.row3 + 44px; x1: board.right; y1: board.row3 + 44px; }
-        Dot { hot: f0.hot || t0.has-hover; at-x: board.px(0); at-y: board.py(0); }
-        Dot { hot: f4.hot || t4.has-hover; at-x: board.px(4); at-y: board.py(4); }
-        Dot { hot: f3.hot || t3.has-hover; at-x: board.px(3); at-y: board.py(3); }
-        Dot { hot: f1.hot || t1.has-hover; at-x: board.px(1); at-y: board.py(1); }
-        Dot { hot: f2.hot || t2.has-hover; at-x: board.px(2); at-y: board.py(2); }
-        Dot { hot: f5.hot || t5.has-hover; at-x: board.under-x + S.spots[5].dot-x * board.k2; at-y: board.under-y + S.spots[5].dot-y * board.k2; }
-
-        f0 := KeyField { index: 0; x: board.left; y: board.row1; width: board.side; }
-        f4 := KeyField { index: 4; x: board.left; y: board.row2; width: board.side; }
-        f3 := KeyField { index: 3; x: board.left; y: board.row3; width: board.side; }
-        f1 := KeyField { index: 1; x: board.right; y: board.row1; width: board.side; }
-        f2 := KeyField { index: 2; x: board.right; y: board.row2; width: board.side; }
-        f5 := KeyField { index: 5; x: board.right; y: board.row3; width: board.side; }
+        for i[n] in board.order: Lead {
+            hot: board.lit(i);
+            x0: i == board.last ? board.under-x + S.under-edge * board.k2 : board.px(i);
+            y0: i == board.last ? self.y1 : board.py(i);
+            x1: n < board.half ? board.left + board.side : board.right;
+            y1: board.line(n) + board.pin;
+        }
+        for i in board.order: Dot { hot: board.lit(i); at-x: board.px(i); at-y: board.py(i); }
+        for i[n] in board.order: KeyField {
+            index: i;
+            gap: board.gap;
+            x: n < board.half ? board.left : board.right;
+            y: board.line(n);
+            width: board.side;
+            changed hot => { board.point(i, self.hot); }
+            changed held => { if (self.held) { board.held = i; } else if (board.held == i) { board.held = -1; } }
+        }
     }
 }
 

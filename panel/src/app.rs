@@ -24,8 +24,8 @@ struct App {
     message: Result<String, String>,
     /// DPI 的 X、Y 分开设置
     split: bool,
-    /// 上次读到设置的是哪款鼠标，是不是有线
-    link: Option<(&'static Product, bool)>,
+    /// 上次读到的设置是从哪来的
+    link: Option<Place>,
     demo: Option<bool>,
     /// 界面上现在画的是哪个外观
     look: Cell<Option<art::Key>>,
@@ -149,8 +149,6 @@ impl App {
         s.set_nodes(list());
         s.set_node_notes(list());
         s.set_keys(list());
-        let group = |i| GROUPS.iter().find(|g| g.0 == i).map_or("", |g| g.1);
-        s.set_actions(choices(ACTIONS.iter().enumerate().map(|(i, a)| (a.1.to_owned(), group(i)))));
         s.set_usages(choices(usages().map(|u| (key_name(u).unwrap(), ""))));
         s.set_led_choices(choices(LEDS.map(|l| (l.to_owned(), "")).into_iter()));
         let app = Rc::new(RefCell::new(App {
@@ -208,7 +206,7 @@ impl App {
             Msg::Busy(text) => self.busy = Some(text),
             Msg::State(state) => {
                 if let Ok(s) = &state {
-                    let link = (s.info.product, s.info.wired);
+                    let link = (s.info.product, s.info.wired, s.info.profile);
                     let old = self.link.replace(link);
                     if old.is_some_and(|l| l.0 != link.0) {
                         // 换了一款鼠标，没应用的改动不能带过去
@@ -216,6 +214,11 @@ impl App {
                     } else if old != Some(link) {
                         // 有线和无线的回报率分开保存，也不能带到另一种连接上
                         self.draft.rate = self.base.rate;
+                        if old.is_some_and(|l| l.2 != link.2) {
+                            // 这两样每个板载档案各存一份
+                            self.draft.dpi.clone_from(&self.base.dpi);
+                            self.draft.buttons.clone_from(&self.base.buttons);
+                        }
                     }
                     let (lod, land) = (self.draft.lod, self.land);
                     self.draft.follow(&self.base, &s.settings);
@@ -304,12 +307,13 @@ impl App {
             Act::DemoOff => self.switch(None),
             Act::ResetKey | Act::ResetKeys => {
                 // 单个键先改回鼠标里的动作；本来就没改过，才恢复默认
-                let saved = self.base.buttons.map(|b| b[i.min(EDITABLE_BUTTONS - 1)]);
-                for (k, r) in self.draft.buttons.iter_mut().flat_map(|b| b[..EDITABLE_BUTTONS].iter_mut().enumerate()) {
+                let stock = self.product().stock_buttons();
+                let saved = self.base.buttons.as_ref().and_then(|b| b.get(i));
+                for (k, r) in self.draft.buttons.iter_mut().flat_map(|b| keys_mut(b).iter_mut().enumerate()) {
                     if what == Act::ResetKeys {
-                        *r = default_action(k);
+                        *r = stock[k];
                     } else if k == i {
-                        *r = saved.filter(|s| s != r).unwrap_or(default_action(k));
+                        *r = *saved.filter(|s| *s != r).unwrap_or(&stock[k]);
                     }
                 }
             }
@@ -345,7 +349,7 @@ impl App {
     /// 按键全改掉、一个左键都不剩时不让应用
     fn no_left(&self) -> bool {
         let keys = &self.draft.buttons;
-        *keys != self.base.buttons && keys.as_ref().is_some_and(|b| !b[..EDITABLE_BUTTONS].iter().any(is_left_click))
+        *keys != self.base.buttons && keys.as_ref().is_some_and(|b| !b[..editable(b)].iter().any(is_left_click))
     }
     fn can_apply(&self) -> bool {
         self.device.is_ok() && self.draft != self.base && !self.no_left()
@@ -492,10 +496,10 @@ impl App {
                 *curve = was.filter(|w| w.1 == nodes).map_or_else(|| curve_from(nodes), |w| w.0.clone());
             }
             Item::Action | Item::Modifier | Item::Usage => {
-                let Some(r) = d.buttons.as_mut().and_then(|b| b[..EDITABLE_BUTTONS].get_mut(i)) else { return };
+                let Some(r) = d.buttons.as_mut().and_then(|b| keys_mut(b).get_mut(i)) else { return };
                 match item {
                     Item::Action => {
-                        if let Some((new, _)) = ACTIONS.get(n as usize).filter(|a| !same_action(&a.0, r)) {
+                        if let Some((new, _)) = actions(product).get(n as usize).filter(|a| !same_action(&a.0, r)) {
                             *r = *new;
                         }
                     }
@@ -587,6 +591,12 @@ impl App {
         let product = self.product();
         s.set_model(self.link.map_or("", |l| l.0.name).into());
         s.set_trio(product.trio);
+        s.set_dav2(product.dav2());
+        let actions = actions(product);
+        if s.get_actions().row_count() != actions.len() {
+            let group = |i| GROUPS.iter().find(|g| g.0 == i).map_or("", |g| g.1);
+            s.set_actions(choices(actions.iter().enumerate().map(|(i, a)| (a.1.to_owned(), group(i)))));
+        }
         s.set_tuning(product.tuning);
         s.set_three_leds(product.leds);
         s.set_max_dpi(product.max_dpi.into());
@@ -692,19 +702,20 @@ impl App {
         fill(s.get_nodes(), nodes.into_iter().flatten());
         fill(s.get_node_notes(), nodes.into_iter().flatten().enumerate().map(|(i, v)| self.node_note(i, v)));
 
-        let keys = d.buttons.iter().flat_map(|k| k[..EDITABLE_BUTTONS].iter().enumerate());
+        let (ids, stock) = (product.button_ids(), product.stock_buttons());
+        let keys = d.buttons.iter().flat_map(|k| k[..editable(k)].iter().enumerate());
         fill(s.get_keys(), keys.map(|(i, r)| {
             let old = b.buttons.as_ref().map(|b| b[i]).filter(|old| old != r);
             let key = is_key(r);
             KeyInfo {
-                name: KEYS[i].into(),
-                action: ACTIONS.iter().position(|a| same_action(&a.0, r)).map_or(-1, |i| i as i32),
+                name: KEYS.iter().find(|k| k.0 == ids[i]).unwrap().1.into(),
+                action: actions.iter().position(|a| same_action(&a.0, r)).map_or(-1, |i| i as i32),
                 text: action_name(r).unwrap_or("其他动作").into(),
-                stock: *r == default_action(i),
-                stock_text: action_text(&default_action(i)).into(),
+                stock: *r == stock[i],
+                stock_text: action_text(&stock[i]).into(),
                 was: old.map(|r| action_text(&r)).unwrap_or_default().into(),
                 note: [
-                    (i == 5 && !keeps_power_off(r)).then(|| "长按可能无法关机".to_owned()),
+                    (ids[i] == 0x60 && !keeps_power_off(r)).then(|| "长按可能无法关机".to_owned()),
                     action_name(r).is_none().then(|| format!("其他工具设置的：{r:02X?}")),
                 ].into_iter().flatten().collect::<Vec<_>>().join("\n").into(),
                 keyboard: key,
@@ -716,7 +727,7 @@ impl App {
             }
         }));
         s.set_no_left(self.no_left());
-        s.set_all_stock(d.buttons.as_ref().is_none_or(|b| (0..EDITABLE_BUTTONS).all(|i| b[i] == default_action(i))));
+        s.set_all_stock(d.buttons.as_ref().is_none_or(|b| b[..editable(b)] == stock[..editable(b)]));
     }
 
     fn sync_sensor(&self, s: &S) {
@@ -842,11 +853,15 @@ fn path(curve: &[f32]) -> String {
 }
 
 const LEDS: [&str; 5] = ["关闭", "电量", "连接质量", "回报率", "DPI 档位"];
-const KEYS: [&str; EDITABLE_BUTTONS] = ["左键", "右键", "滚轮按下", "侧键（后）", "侧键（前）", "底部 DPI 键"];
+/// 按键编号和名字
+const KEYS: [(u8, &str); 9] = [
+    (1, "左键"), (2, "右键"), (3, "滚轮按下"), (4, "侧键（后）"), (5, "侧键（前）"), (0x60, "底部 DPI 键"),
+    (0x0B, "DPI 键（前）"), (0x0C, "DPI 键（后）"), (0x0E, "底部档案键"),
+];
 const MODES: [&str; 4] = ["经典", "自然", "跳跃", "自定义曲线"];
 /// fps 档、是否 16K、名字；顺序同界面
 const SCAN: [(u8, bool, &str); 4] = [(0, false, "跟随回报率"), (2, false, "至少 4000"), (3, false, "固定 8000"), (4, true, "固定 16000")];
-/// 另外三款：始终最高就是无线时也用插线时的模式
+/// 另外几款：始终最高就是无线时也用插线时的模式
 const TRIO_SCAN: [(u8, bool, &str); 2] = [(0, false, "跟随回报率"), (0, true, "始终最高")];
 /// 只有原厂低电量模式（Mode E）会把 b6:57 设成这个值
 const LOW_POWER: u8 = 0x0D;
@@ -966,7 +981,7 @@ fn highest_land(lift: u8) -> u8 {
 
 /// 动作列表里各组的标题，以及从第几个动作开始
 const GROUPS: [(usize, &str); 4] = [(0, "鼠标"), (8, "DPI"), (11, "媒体"), (17, "其他")];
-const ACTIONS: [(Record, &str); 19] = [
+const ACTIONS: [(Record, &str); 20] = [
     ([1, 1, 1, 0, 0, 0, 0], "左键"),
     ([1, 1, 2, 0, 0, 0, 0], "右键"),
     ([1, 1, 3, 0, 0, 0, 0], "中键"),
@@ -987,7 +1002,16 @@ const ACTIONS: [(Record, &str); 19] = [
     ([0x0A, 2, 0, 0xE2, 0, 0, 0], "静音"),
     ([2, 2, 0, 0x04, 0, 0, 0], "键盘按键"),
     ([0; 7], "禁用"),
+    (PROFILE_CYCLE, "切换板载档案"), // 只有 DeathAdder V2 Pro 有，见 actions
 ];
+fn actions(p: &Product) -> &'static [(Record, &'static str)] {
+    &ACTIONS[..ACTIONS.len() - !p.dav2() as usize]
+}
+/// 能改的那些键
+fn keys_mut(buttons: &mut [Record]) -> &mut [Record] {
+    let n = editable(buttons);
+    &mut buttons[..n]
+}
 
 /// HID 键盘用途码
 fn key_name(usage: u8) -> Option<String> {
@@ -1034,15 +1058,13 @@ fn action_text(r: &Record) -> String {
     }
     action_name(r).map_or_else(|| format!("{r:02X?}"), Into::into)
 }
-fn default_action(i: usize) -> Record {
-    if BUTTON_IDS[i] == 0x60 { DPI_CYCLE } else { [1, 1, BUTTON_IDS[i], 0, 0, 0, 0] }
-}
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::sim::Sim;
     use i_slint_backend_testing::*;
+    use vv4_firmware::dav2;
     use slint::platform::{Key, PointerEventButton::Left, WindowEvent};
     use std::time::Duration;
 
@@ -1050,8 +1072,7 @@ mod tests {
         state_of(&PRODUCTS[0], wired)
     }
     fn state_of(product: &'static Product, wired: bool) -> Msg {
-        let mut sim = Sim::new(wired, true);
-        sim.product = product;
+        let mut sim = Sim::of(product, wired, true);
         let mut m = Mouse(&mut sim);
         Msg::State(Ok(Box::new(State { info: m.info().unwrap(), settings: m.settings(), sensor: None })))
     }
@@ -1223,7 +1244,7 @@ mod tests {
         assert_eq!(t.draft().low_battery, Some(25));
 
         t.click(BUTTON, "应用 4 项");
-        let Ok(Job::Apply { to: Some((_, false)), now, want }) = t.sent.try_recv() else { panic!("没有发出应用") };
+        let Ok(Job::Apply { to: Some((_, false, 1)), now, want }) = t.sent.try_recv() else { panic!("没有发出应用") };
         assert!(*now == t.app.borrow().base && *want == t.draft());
         t.receive(Msg::Done(Err("失败".into())));
         t.click(BUTTON, "放弃");
@@ -1330,8 +1351,7 @@ mod tests {
         let t = Desk::new();
         let has = |label: &str| ElementHandle::find_by_accessible_label(&t.ui, label).next().is_some();
         t.page(0);
-        let mut sim = Sim::new(true, true); // 就算有应答，也不发补丁命令
-        sim.product = carbon;
+        let mut sim = Sim::of(carbon, true, true); // 就算有应答，也不发补丁命令
         let mut m = Mouse(&mut sim);
         let state = State { info: m.info().unwrap(), settings: m.settings(), sensor: None };
         assert_eq!(state.settings.slot, None);
@@ -1345,7 +1365,7 @@ mod tests {
         assert_eq!(file_name(carbon), "deathadder-v4-pro-碳纤维版.json");
     }
 
-    /// 另外三款：没有的设置不出现，值是这几款自己的；刷机前要说明没在真鼠标上试过
+    /// 另外几款：没有的设置不出现，值是这几款自己的；刷机前要说明没在真鼠标上试过
     #[test]
     fn trio_pages() {
         let t = Desk::new();
@@ -1356,7 +1376,7 @@ mod tests {
         t.page(1);
         t.click(BUTTON, "从官网下载");
         assert!(t.sent.try_recv().is_err());
-        for product in PRODUCTS.iter().filter(|p| p.trio) {
+        for product in PRODUCTS.iter().filter(|p| p.trio && !p.dav2()) {
             let risk = "未经真机测试，风险自负";
             t.page(3);
             t.receive(state_of(product, true));
@@ -1388,6 +1408,76 @@ mod tests {
             assert!(matches!(t.sent.try_recv(), Ok(Job::Flash(p, Package::Custom)) if p == product));
             t.receive(Msg::Done(Ok(String::new())));
         }
+    }
+
+    /// DeathAdder V2 Pro：传感器设置又少几项，按键多两个；换了板载档案，照旧档案改的东西不能写进去
+    /// 指针和焦点各亮各的键，互不影响；换成键数不同的鼠标后不留着
+    #[test]
+    fn keys_light_up() {
+        let t = Desk::new();
+        t.page(4);
+        let lit = || -> Vec<usize> {
+            let masks = ElementHandle::find_by_element_type_name(&t.ui, "Mask");
+            masks.enumerate().filter(|(_, m)| m.computed_opacity() > 0.5).map(|(i, _)| i).collect()
+        };
+        let point = |label: &str| {
+            let e = t.find(AccessibleRole::Combobox, label);
+            let (at, size) = (e.absolute_position(), e.size());
+            let position = slint::LogicalPosition::new(at.x + size.width / 2.0, at.y + size.height / 2.0);
+            t.ui.window().dispatch_event(WindowEvent::PointerMoved { position });
+            t.tick();
+        };
+        t.click(AccessibleRole::Combobox, "右键");
+        t.key(Key::Escape);
+        point("左键");
+        assert_eq!(lit(), [0, 1]);
+        t.ui.window().dispatch_event(WindowEvent::PointerMoved { position: slint::LogicalPosition::new(700.0, 30.0) });
+        t.tick();
+        assert_eq!(lit(), [1]);
+        point("侧键（前）");
+        t.receive(state_of(&PRODUCTS[6], false));
+        t.ui.window().dispatch_event(WindowEvent::PointerMoved { position: slint::LogicalPosition::new(700.0, 30.0) });
+        t.tick();
+        assert_eq!(lit(), [0; 0]);
+    }
+
+    #[test]
+    fn dav2_pages() {
+        let product = PRODUCTS.iter().find(|p| p.dav2()).unwrap();
+        let t = Desk::new();
+        let has = |label: &str| ElementHandle::find_by_accessible_label(&t.ui, label).next().is_some();
+        let on = |profile| {
+            let Msg::State(Ok(mut s)) = state_of(product, true) else { unreachable!() };
+            s.info.profile = profile;
+            t.receive(Msg::State(Ok(s)));
+        };
+        assert!(!t.ui.global::<S>().get_actions().iter().any(|a| a.text == "切换板载档案"));
+        on(1);
+        t.page(0);
+        assert!(!has("静止死区") && !has("落地平滑") && !has("静止时降低 CPI"));
+        t.click(AccessibleRole::Switch, "休息模式"); // 原厂睡醒后是开的
+        t.click(AccessibleRole::Switch, "直线修正");
+        t.click(AccessibleRole::RadioButton, "始终最高");
+        t.click(AccessibleRole::Switch, "帧同步");
+        let want = Slot { flags: dav2::FLAGS, ..dav2::STOCK };
+        assert!(t.draft().slot == Some(want) && product.takes(&want));
+        assert_eq!(t.ui.global::<S>().get_pending(), 4);
+        t.page(2);
+        assert!(has("高") && !has("分别设置"));
+
+        t.page(4);
+        for name in ["滚轮按下", "DPI 键（前）", "DPI 键（后）", "底部档案键"] {
+            t.find(AccessibleRole::Combobox, name);
+        }
+        t.click(AccessibleRole::Combobox, "右键");
+        (0..18).for_each(|_| t.key(Key::DownArrow));
+        t.key(Key::Return);
+        assert_eq!(t.draft().buttons.unwrap()[1], PROFILE_CYCLE);
+        t.app.borrow_mut().draft.sleep_s = Some(900);
+        on(2);
+        assert_eq!((t.edited(), t.draft().slot), (vec!["自动休眠", "传感器"], Some(want)));
+        t.click(BUTTON, "应用 5 项");
+        assert!(matches!(t.sent.try_recv(), Ok(Job::Apply { to: Some((_, true, 2)), .. })));
     }
 
     /// 界面上的鼠标跟着真鼠标的外观走，断开就不画

@@ -2,6 +2,9 @@
 use crate::{art, hid, mouse::*, patch::{self, Firmware}, sim::Sim};
 use std::{fs, path::{Path, PathBuf}, process::Command, sync::{Arc, Mutex, atomic::{AtomicBool, Ordering::Relaxed}, mpsc::*}, thread::sleep, time::Duration};
 
+/// 设置是从哪读来的：哪款鼠标，是不是有线，第几个板载档案
+pub type Place = (&'static Product, bool, u8);
+
 pub enum Job {
     /// 接收器发来通知：鼠标连上或断开了
     Link,
@@ -10,7 +13,7 @@ pub enum Job {
     Refresh,
     /// 换成模拟鼠标（Some(是否已打补丁)），或换回真鼠标
     Demo(Option<bool>),
-    Apply { to: Option<(&'static Product, bool)>, now: Box<Settings>, want: Box<Settings> },
+    Apply { to: Option<Place>, now: Box<Settings>, want: Box<Settings> },
     ReapplyLod(Lod),
     DownloadUpdater(&'static Firmware),
     UseUpdater(&'static Firmware, PathBuf),
@@ -94,21 +97,25 @@ fn simulated(demo: Option<bool>) -> Option<Port> {
 }
 
 /// 读取全部状态。读到一半无线断一下，会有几项没读到，界面会以为鼠标没有这些项，把没应用的改动也扔掉。
-/// 所以比上次少了就再读，最多三遍。
+/// 所以比上次少了就再读，最多三遍。读到一半换了档案也再读，免得两个档案的设置混在一起。
 pub fn read(link: &mut dyn Link, last: Option<&(&'static Product, bool, Settings)>) -> Result<Box<State>> {
     let before = last.filter(|l| (l.0, l.1) == (link.product(), link.wired()));
     let mut m = Mouse(link);
-    let mut settings = m.settings();
-    for _ in 0..2 {
-        if before.is_none_or(|b| !settings.lacks(&b.2)) {
-            break;
+    for last in [false, false, true] {
+        let profile = m.profile().ok();
+        let settings = m.settings();
+        if !last && before.is_some_and(|b| settings.lacks(&b.2)) {
+            sleep(Duration::from_millis(300));
+            continue;
         }
-        sleep(Duration::from_millis(300));
-        settings = m.settings();
+        let sensor = settings.slot.and_then(|_| m.sensor_mode().ok());
+        // 最后再问一次：读到一半断开的话，这里会失败，不会把没读到的项当成新设置
+        let info = m.info()?;
+        if profile == Some(info.profile) {
+            return Ok(Box::new(State { info, settings, sensor }));
+        }
     }
-    let sensor = settings.slot.and_then(|_| m.sensor_mode().ok());
-    // 最后再问一次：读到一半断开的话，这里会失败，不会把没读到的项当成新设置
-    Ok(Box::new(State { info: m.info()?, settings, sensor }))
+    Err(Error::Mismatch("板载档案"))
 }
 
 impl Worker {
@@ -224,10 +231,13 @@ impl Worker {
             }
             Job::Apply { to, now, want } => {
                 self.send(Msg::Busy("正在写入…"));
-                // 改动可能是照着另一款鼠标，或者另一种连接的设置做的
+                // 改动可能是照着另一款鼠标、另一种连接或另一个档案的设置做的
                 self.mouse().and_then(|mut m| {
-                    if to != Some((m.0.product(), m.0.wired())) {
+                    let Some(to) = to.filter(|t| (t.0, t.1) == (m.0.product(), m.0.wired())) else {
                         return Err("连接变了，请重新应用".into());
+                    };
+                    if m.profile().map_err(text)? != to.2 {
+                        return Err(MOVED.into());
                     }
                     match m.apply(&now, &want) {
                         Ok(done) if done.is_empty() => Ok("没有更改".into()),
@@ -304,7 +314,7 @@ fn download_updater(firmware: &Firmware) -> std::result::Result<(), String> {
     result
 }
 
-/// Viper V4 Pro 的更新器每刷成一次就在日志里记一行，日志只增不减。返回一共记了几次；另外三款的日志里没有这个，返回 None。
+/// Viper V4 Pro 的更新器每刷成一次就在日志里记一行，日志只增不减。返回一共记了几次；另外几款的日志里没有这个，返回 None。
 fn upgrades_logged(product: &Product) -> Option<usize> {
     if product.trio {
         return None;
@@ -371,7 +381,7 @@ fn verify_flash(product: &Product, firmware: &Firmware, pkg: patch::Package, bef
             return flash_result(firmware.device_version(pkg), before, i.version, logged);
         }
     }
-    // 另外三款刷到一半可能停在刷机模式，面板认不出来，但更新器能接着刷。DeathAdder V4 Pro 的更新器要在鼠标页等着它插上
+    // 另外几款刷到一半可能停在刷机模式，面板认不出来，但更新器能接着刷。DeathAdder V4 Pro 的更新器要在鼠标页等着它插上
     let exe = data_dir().join(firmware.file_name(pkg));
     Err(match product.wired {
         0x00BE => format!("鼠标未连接。没刷完的话，拔掉线运行 {}，关掉面板，到鼠标那一页再插上", exe.display()),
@@ -411,5 +421,36 @@ fn run_elevated(exe: &std::path::Path) -> std::result::Result<(), String> {
         let waited = WaitForSingleObject(info.hProcess, INFINITE);
         CloseHandle(info.hProcess);
         if waited == WAIT_OBJECT_0 { Ok(()) } else { Err("等待更新器失败".into()) }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 改动是照着哪只鼠标、哪种连接、哪个档案做的，就只能写回那里
+    #[test]
+    fn apply_checks_the_place() {
+        let product = &PRODUCTS[6];
+        for (to, off, said) in [
+            ((product, false, 1), false, Ok("已写入".to_owned())),
+            ((product, false, 2), false, Err(MOVED.to_owned())),
+            ((product, true, 1), false, Err("连接变了，请重新应用".to_owned())),
+            ((&PRODUCTS[5], false, 1), false, Err("连接变了，请重新应用".to_owned())),
+            ((product, false, 1), true, Err(Error::Asleep.to_string())),
+        ] {
+            let mut sim = Sim::of(product, false, true);
+            let now = Mouse(&mut sim).settings();
+            sim.off = off;
+            let (events, inbox) = channel();
+            let mut worker = Worker {
+                port: Some(Port::Sim(Box::new(sim))), last: None, stale: None, events, wake: Arc::new(|| {}), art: Arc::default(), changed: Arc::default(),
+            };
+            let want = Settings { sleep_s: Some(600), ..now.clone() };
+            worker.job(Job::Apply { to: Some(to), now: Box::new(now), want: Box::new(want) });
+            let Some(Port::Sim(sim)) = &worker.port else { unreachable!() };
+            assert_eq!(sim.writes.is_empty(), said.is_err());
+            assert!(inbox.try_iter().any(|m| matches!(m, Msg::Done(r) if r == said)), "{said:?}");
+        }
     }
 }

@@ -3,7 +3,7 @@
 use crate::patch::{self, Firmware};
 use serde::{Deserialize, Serialize};
 use std::{fmt, thread::sleep, time::Duration};
-use vv4_firmware::{ACK, Slot, flag, op, trio};
+use vv4_firmware::{ACK, Slot, dav2, flag, op, trio};
 
 /// 一款鼠标。设置命令的格式都一样，不一样的只有这些。
 pub struct Product {
@@ -17,12 +17,12 @@ pub struct Product {
     pub leds: bool,
     /// 有旋转角度和动态灵敏度
     pub tuning: bool,
-    /// 固件补丁用 `trio` 那套传感器设置，而不是毒蝰 V4 Pro 的。没在真鼠标上试过。
+    /// Viper V4 Pro 以外有补丁的几款：能调的传感器设置不同，也没在真鼠标上试过。
     pub trio: bool,
     /// 官方还没发布固件的就没有补丁，只能改基本设置
     pub firmware: Option<&'static Firmware>,
 }
-pub static PRODUCTS: [Product; 5] = [
+pub static PRODUCTS: [Product; 7] = [
     Product {
         name: "Viper V4 Pro", wired: 0x00E5, receiver: 0x00E6, max_dpi: 50000, max_rate: 8000,
         leds: true, tuning: true, trio: false, firmware: Some(&patch::VIPER_V4_PRO),
@@ -43,6 +43,14 @@ pub static PRODUCTS: [Product; 5] = [
         name: "DeathAdder V4 Pro\n碳纤维版", wired: 0x00EF, receiver: 0x00F0, max_dpi: 50000, max_rate: 8000,
         leds: true, tuning: true, trio: false, firmware: None,
     },
+    Product {
+        name: "Viper V2 Pro", wired: 0x00A5, receiver: 0x00A6, max_dpi: 30000, max_rate: 1000,
+        leds: false, tuning: false, trio: true, firmware: Some(&patch::VIPER_V2_PRO),
+    },
+    Product {
+        name: "DeathAdder V2 Pro", wired: 0x007C, receiver: 0x007D, max_dpi: 20000, max_rate: 1000,
+        leds: false, tuning: false, trio: true, firmware: Some(&patch::DEATHADDER_V2_PRO),
+    },
 ];
 impl PartialEq for Product {
     fn eq(&self, other: &Self) -> bool {
@@ -55,16 +63,46 @@ impl fmt::Debug for Product {
     }
 }
 impl Product {
+    /// DeathAdder V2 Pro 比其他几款老：按键、板载档案、抬起高度和传感器设置都不一样。
+    pub fn dav2(&self) -> bool {
+        self.wired == 0x007C
+    }
     /// 原厂手感对应的传感器设置
     pub fn stock_slot(&self) -> Slot {
-        if self.trio { trio::STOCK } else { Slot::STOCK }
+        match self {
+            p if p.dav2() => dav2::STOCK,
+            p if p.trio => trio::STOCK,
+            _ => Slot::STOCK,
+        }
+    }
+    /// 按键编号，按固件里表的顺序。每款的前五个都一样；最后两个是滚轮，不能改。
+    pub fn button_ids(&self) -> &'static [u8] {
+        if self.dav2() { &[1, 2, 3, 4, 5, 0x0B, 0x0C, 0x0E, 9, 0x0A] } else { &[1, 2, 3, 4, 5, 0x60, 9, 0x0A] }
+    }
+    /// 每个键出厂时的动作
+    pub fn stock_buttons(&self) -> Vec<Record> {
+        let action = |&id| match id {
+            0x60 => DPI_CYCLE,
+            0x0B => [6, 1, 1, 0, 0, 0, 0], // DPI 加、减一档
+            0x0C => [6, 1, 2, 0, 0, 0, 0],
+            0x0E => PROFILE_CYCLE,
+            _ => [1, 1, id, 0, 0, 0, 0],
+        };
+        self.button_ids().iter().map(action).collect()
+    }
+    /// 分别设置抬起、落下时，0B:85 的应答里抬起放在第几个字节，落下紧跟着。
+    /// DeathAdder V3 Pro 和 Viper V2 Pro 前面多一个 4。
+    pub fn lift_at(&self) -> usize {
+        if [0x00B6, 0x00A5].contains(&self.wired) { 4 } else { 3 }
     }
     /// 这份传感器设置能不能写进这款鼠标
     pub fn takes(&self, s: &Slot) -> bool {
         let landing = (s.land_a, s.land_b);
         let follow = landing == (trio::FOLLOW, trio::FOLLOW);
         !s.active()
-            || if self.trio {
+            || if self.dav2() {
+                s.flags & !dav2::FLAGS == 0 && Slot { flags: 0, ..*s } == dav2::STOCK
+            } else if self.trio {
                 s.fps == 0 && s.flags & (flag::ANGLE_SNAP | flag::DOWNSHIFT) == 0 && (follow || landing == (trio::NO_SMOOTHING, trio::NO_SMOOTHING))
             } else {
                 !follow
@@ -106,6 +144,8 @@ impl fmt::Display for Error {
     }
 }
 pub type Result<T> = std::result::Result<T, Error>;
+
+pub const MOVED: &str = "鼠标换了档案，请重新设置";
 
 fn invalid<T>(msg: impl Into<String>) -> Result<T> {
     Err(Error::Invalid(msg.into()))
@@ -182,10 +222,13 @@ pub struct Dynamic {
     pub thresholds: [u8; 4],
 }
 pub type Record = [u8; 7];
-/// 按键 ID，顺序即固件出厂表顺序。前 6 个可改，后两个是滚轮。
-pub const BUTTON_IDS: [u8; 8] = [0x01, 0x02, 0x03, 0x04, 0x05, 0x60, 0x09, 0x0A];
-pub const EDITABLE_BUTTONS: usize = 6;
 pub const DPI_CYCLE: Record = [6, 1, 6, 0, 0, 0, 0];
+pub const PROFILE_CYCLE: Record = [7, 1, 4, 0, 0, 0, 0];
+
+/// 能改的有几个键：除去最后两个，那是滚轮
+pub fn editable(buttons: &[Record]) -> usize {
+    buttons.len().saturating_sub(2)
+}
 
 pub fn is_left_click(r: &Record) -> bool {
     r[0] == 1 && r[2] == 1
@@ -197,8 +240,8 @@ pub fn keeps_power_off(r: &Record) -> bool {
 
 /// 能安全写入的记录。固件的执行器不检查参数，越界值会变成奇怪的按键位或 DPI 档位；
 /// HyperShift（0C）要求第二层也写好，本面板不支持。原本就在鼠标里的记录不受此限制。
-pub fn record_ok(r: &Record, max_dpi: u16) -> bool {
-    let dpi = |i| (MIN_DPI..=max_dpi).contains(&u16::from_be_bytes([r[i], r[i + 1]]));
+pub fn record_ok(r: &Record, product: &Product) -> bool {
+    let dpi = |i| (MIN_DPI..=product.max_dpi).contains(&u16::from_be_bytes([r[i], r[i + 1]]));
     match r[0] {
         0 => true,
         1 => matches!(r[2], 1..=5 | 9 | 0x0A),
@@ -209,6 +252,7 @@ pub fn record_ok(r: &Record, max_dpi: u16) -> bool {
             5 => dpi(3) && dpi(5),
             _ => false,
         },
+        7 => product.dav2() && r[1] == 1 && matches!(r[2], 1 | 2 | 4 | 5), // 换板载档案
         0x0A => u16::from_be_bytes([r[2], r[3]]) <= 0x23C,
         0x0B => (1..=5).contains(&r[2]),
         _ => false,
@@ -229,7 +273,7 @@ pub struct Settings {
     pub dynamic: Option<Dynamic>,
     /// 固件只能读回“本次开机后写入过”的曲线，断电后读不到是正常现象。
     pub curve: Option<Vec<f32>>,
-    pub buttons: Option<[Record; 8]>,
+    pub buttons: Option<Vec<Record>>,
     /// 固件补丁的持久槽；None = 没打补丁
     #[serde(with = "slot_serde")]
     pub slot: Option<Slot>,
@@ -286,7 +330,7 @@ impl Settings {
     }
     /// 导入配置：只取文件里有、当前鼠标也读得到的项。
     pub fn import(&mut self, file: &Settings, product: &Product) {
-        let slot = self.slot;
+        let (slot, lod, buttons) = (self.slot, self.lod, self.buttons.clone());
         macro_rules! go {
             ($f:ident, $name:literal, $volatile:literal) => {
                 if file.$f.is_some() && (self.$f.is_some() || $volatile && product.tuning) {
@@ -296,6 +340,16 @@ impl Settings {
         }
         each_field!(go);
         self.slot = self.slot.filter(|s| file.trio == product.trio && product.takes(s)).or(slot);
+        if product.dav2() && matches!(self.lod, Some(Lod::Asymmetric { .. })) {
+            self.lod = lod;
+        }
+        // 按键多少不一样的两款，只有前五个是同样的键
+        if let (Some(new), Some(mut old)) = (&mut self.buttons, buttons)
+            && new.len() != old.len()
+        {
+            old.iter_mut().zip(new.iter()).take(5).filter(|(_, n)| record_ok(n, product)).for_each(|(o, n)| *o = *n);
+            *new = old;
+        }
     }
     /// 与鼠标里不同的项目名
     pub fn changes(&self, device: &Settings) -> Vec<&'static str> {
@@ -354,6 +408,8 @@ pub struct Info {
     pub version: [u8; 3],
     /// 雷蛇的外观编号，每个编号的样子见 art.rs；读不到当成黑色
     pub edition: u8,
+    /// 正在用的板载档案，见 `Mouse::profile`；读不到是 0
+    pub profile: u8,
     pub receiver: Option<[u8; 3]>,
     pub battery: Option<u8>,
     pub charging: Option<bool>,
@@ -414,9 +470,20 @@ impl Mouse<'_> {
     /// 鼠标关机、休眠或离得太远。由接收器自己回答，不会吵醒鼠标；有线时看插拔就够了。
     pub fn lost(&mut self) -> bool {
         match self.receiver(0x00, 0xB8, &[0]) {
+            Ok(a) if matches!(self.0.product().wired, 0x007C | 0x00A5) => a[0] & 1 == 0, // 它们的接收器能配两个设备，每个占一位
             Ok(a) => a[0] == 0,
             Err(e) => e == Error::Asleep, // 没应答之类的不算，免得偶尔一次读不到就当成断开
         }
+    }
+
+    /// 正在用的板载档案，1 到 5。只有 DeathAdder V2 Pro 能换（底部的键），回报率、DPI 和按键每个档案各存一份。
+    /// 固件不检查档案号，写到 5 以外会改坏内存。
+    pub fn profile(&mut self) -> Result<u8> {
+        if !self.0.product().dav2() {
+            return Ok(1);
+        }
+        let n = self.cmd(0x05, 0x84, &[0])?[0];
+        if (1..=5).contains(&n) { Ok(n) } else { Err(Error::Mismatch("板载档案")) }
     }
 
     pub fn info(&mut self) -> Result<Info> {
@@ -428,6 +495,7 @@ impl Mouse<'_> {
             max_rate: if self.old_rate() { 1000 } else { product.max_rate },
             version: [v[0], v[1], v[2]],
             edition: self.cmd(0x00, 0x86, &[0; 3]).map_or(0, |a| a[1]),
+            profile: self.profile()?,
             receiver: self.receiver(0x00, 0x93, &[0; 8]).ok().map(|a| [a[0], a[1], a[2]]),
             battery: self.cmd(0x07, 0x80, &[0; 2]).ok().map(|a| percent(a[1])),
             charging: self.cmd(0x07, 0x84, &[0; 2]).ok().map(|a| a[1] != 0),
@@ -435,9 +503,10 @@ impl Mouse<'_> {
     }
 
     pub fn settings(&mut self) -> Settings {
+        let profile = self.profile().ok();
         Settings {
             rate: self.rate().ok(),
-            dpi: self.dpi().ok(),
+            dpi: profile.and_then(|p| self.dpi(p).ok()),
             lod: self.lod().ok(),
             sleep_s: self.sleep_s().ok(),
             low_battery: self.low_battery().ok(),
@@ -445,7 +514,7 @@ impl Mouse<'_> {
             angle: self.angle().ok(),
             dynamic: self.dynamic().ok(),
             curve: self.curve().ok(),
-            buttons: self.buttons().ok(),
+            buttons: profile.and_then(|p| self.buttons(p).ok()),
             slot: self.slot().ok(),
             trio: false,
         }
@@ -454,12 +523,14 @@ impl Mouse<'_> {
     /// 把 `want` 与 `now` 的差异写进鼠标，每项写完都读回核对，遇错立即停下。返回改动的项目。
     pub fn apply(&mut self, now: &Settings, want: &Settings) -> std::result::Result<Vec<&'static str>, (Vec<&'static str>, Error)> {
         let mut done = vec![];
+        // 只问一次：写到一半换了档案，剩下的也还是写进原来的档案
+        let profile = self.profile().map_err(|e| (vec![], e))?;
         macro_rules! step {
-            ($name:literal, $field:ident, $set:ident) => {
+            ($name:literal, $field:ident, $set:ident $(, $profile:ident)?) => {
                 if let (Some(old), Some(new)) = (&now.$field, &want.$field)
                     && old != new
                 {
-                    if let Err(e) = self.$set(new) {
+                    if let Err(e) = self.$set($($profile,)? new) {
                         return Err((done, e));
                     }
                     done.push($name);
@@ -469,8 +540,8 @@ impl Mouse<'_> {
         // 先写槽再改回报率：固件保证槽里任何取值都不会让传感器帧率低于回报率，
         // 而换挡时重新进入模式函数，新槽立刻生效。
         step!("传感器", slot, set_slot);
-        step!("回报率", rate, set_rate);
-        step!("DPI", dpi, set_dpi);
+        step!("回报率", rate, set_rate, profile);
+        step!("DPI", dpi, set_dpi, profile);
         step!("抬起高度", lod, set_lod);
         step!("自动休眠", sleep_s, set_sleep_s);
         step!("低电量阈值", low_battery, set_low_battery);
@@ -487,7 +558,7 @@ impl Mouse<'_> {
             }
             done.push("自定义曲线");
         }
-        step!("按键", buttons, set_buttons);
+        step!("按键", buttons, set_buttons, profile);
         Ok(done)
     }
 
@@ -512,13 +583,17 @@ impl Mouse<'_> {
         };
         RATES.iter().find(|r| r.1 == code).map(|r| r.0).ok_or(Error::Mismatch("回报率"))
     }
-    fn set_rate(&mut self, hz: &u32) -> Result<()> {
+    fn set_rate(&mut self, profile: u8, hz: &u32) -> Result<()> {
         let Some(&(_, code)) = RATES.iter().find(|r| r.0 == *hz) else {
             return invalid(format!("不支持的回报率 {hz}"));
         };
         if self.old_rate() {
             if *hz > 1000 {
                 return invalid(format!("当前连接最高 1000 Hz，设不了 {hz}"));
+            }
+            // 这条命令只改正在用的档案
+            if self.profile()? != profile {
+                return invalid(MOVED);
             }
             let _ = self.cmd(0x00, 0x05, &[code / 8]);
             let same = |_| {
@@ -551,8 +626,8 @@ impl Mouse<'_> {
 
     // ---- DPI ----
 
-    fn dpi(&mut self) -> Result<Dpi> {
-        let a = self.send(0x04, 0x86, 80, &[1])?;
+    fn dpi(&mut self, profile: u8) -> Result<Dpi> {
+        let a = self.send(0x04, 0x86, 80, &[profile])?;
         let (active, count) = (a[1] as usize, a[2] as usize);
         // 按键可以跳到档位数之外的档，这时 active > count；界面上不选中任何一档，重选即可修复
         if !(1..=5).contains(&count) || !(1..=5).contains(&active) {
@@ -562,7 +637,7 @@ impl Mouse<'_> {
         let stages = (0..count).map(|i| 4 + 7 * i).map(|o| Stage { x: word(o), y: word(o + 2), extra: word(o + 4) });
         Ok(Dpi { active: active - 1, stages: stages.collect() })
     }
-    fn set_dpi(&mut self, d: &Dpi) -> Result<()> {
+    fn set_dpi(&mut self, profile: u8, d: &Dpi) -> Result<()> {
         // 固件不检查 DPI 范围，必须在这里拦住
         let range = MIN_DPI..=self.0.product().max_dpi;
         if !(1..=5).contains(&d.stages.len())
@@ -572,7 +647,7 @@ impl Mouse<'_> {
             return invalid("DPI 设置超出范围");
         }
         let mut a = [0; 80];
-        a[..3].copy_from_slice(&[1, d.active as u8 + 1, d.stages.len() as u8]);
+        a[..3].copy_from_slice(&[profile, d.active as u8 + 1, d.stages.len() as u8]);
         for (i, s) in d.stages.iter().enumerate() {
             let o = 3 + 7 * i;
             a[o] = i as u8 + 1;
@@ -581,19 +656,21 @@ impl Mouse<'_> {
             a[o + 5..o + 7].copy_from_slice(&s.extra.to_be_bytes());
         }
         self.cmd(0x04, 0x06, &a)?;
-        check("DPI", self.dpi()?, d)
+        check("DPI", self.dpi(profile)?, d)
     }
 
     // ---- 抬起高度 ----
 
     fn lod(&mut self) -> Result<Lod> {
         let a = self.cmd(0x0B, 0x8B, &[0, 4, 0, 0])?;
+        if self.0.product().dav2() && a[2] == 0 {
+            return Ok(Lod::Symmetric(1)); // 它不存抬起高度，每次开机都是中档，应答里却是 0
+        }
         if a[2] != 4 {
             return if a[3] <= 2 { Ok(Lod::Symmetric(a[3])) } else { Err(Error::Mismatch("抬起高度")) };
         }
         let a = self.send(0x0B, 0x85, 11, &[0, 4])?;
-        // DeathAdder V3 Pro 多回一个 4：[0, 4, 4, 0, 抬起, 落下]，其余三款是 [0, 4, _, 抬起, 落下]
-        let at = if self.0.product().wired == 0x00B6 { 4 } else { 3 };
+        let at = self.0.product().lift_at();
         let (lift, land) = (a[at], a[at + 1]);
         if (lift, land) == (0, 0) {
             return Ok(Lod::Asymmetric { lift: 13, land: 12 }); // 从没设过，官方面板也这样显示
@@ -605,12 +682,15 @@ impl Mouse<'_> {
     }
     /// 也供界面单独调用：Viper V4 Pro 的原厂固件开机时只把对称档写进传感器，非对称值重启后要再发一次。
     pub fn set_lod(&mut self, l: &Lod) -> Result<()> {
+        let dav2 = self.0.product().dav2();
         match *l {
             Lod::Symmetric(level @ 0..=2) => {
-                self.cmd(0x0B, 0x03, &[0, 4, 1])?;
+                if !dav2 { // 它收到这条，过几秒会把高度改回中档
+                    self.cmd(0x0B, 0x03, &[0, 4, 1])?;
+                }
                 self.cmd(0x0B, 0x0B, &[0, 4, 1, level])?;
             }
-            Lod::Asymmetric { lift: lift @ 2..=26, land } if land >= 1 && land < lift => {
+            Lod::Asymmetric { lift: lift @ 2..=26, land } if land >= 1 && land < lift && !dav2 => {
                 self.cmd(0x0B, 0x03, &[0, 4, 1])?;
                 self.cmd(0x0B, 0x0B, &[0, 4, 4, 0])?;
                 self.cmd(0x0B, 0x05, &[0, 4, lift - 1, land - 1])?;
@@ -730,42 +810,40 @@ impl Mouse<'_> {
 
     // ---- 按键 ----
 
-    fn record(&mut self, id: u8) -> Result<Record> {
-        // 固件按 ID 查表没有边界检查，ID 只能取自 BUTTON_IDS
-        let a = self.send(0x02, 0x8C, 80, &[1, id, 0])?;
+    fn record(&mut self, profile: u8, id: u8) -> Result<Record> {
+        // 固件按 ID 查表没有边界检查，ID 只能取自 button_ids
+        let a = self.send(0x02, 0x8C, 80, &[profile, id, 0])?;
         Ok(a[3..10].try_into().unwrap())
     }
-    fn buttons(&mut self) -> Result<[Record; 8]> {
+    fn buttons(&mut self, profile: u8) -> Result<Vec<Record>> {
+        let ids = self.0.product().button_ids();
         let a = self.send(0x02, 0x84, 80, &[])?;
-        if a[0] != 8 || a[1..9] != BUTTON_IDS {
+        if a[0] as usize != ids.len() || !a[1..].starts_with(ids) {
             return Err(Error::Mismatch("按键表"));
         }
-        let mut out = [[0; 7]; 8];
-        for (r, id) in out.iter_mut().zip(BUTTON_IDS) {
-            *r = self.record(id)?;
-        }
-        Ok(out)
+        ids.iter().map(|&id| self.record(profile, id)).collect()
     }
-    fn set_buttons(&mut self, want: &[Record; 8]) -> Result<()> {
-        if !want[..EDITABLE_BUTTONS].iter().any(is_left_click) {
+    fn set_buttons(&mut self, profile: u8, want: &[Record]) -> Result<()> {
+        let keys = editable(want);
+        if !want[..keys].iter().any(is_left_click) {
             return invalid("至少要保留一个左键");
         }
-        let now = self.buttons()?;
-        if now[EDITABLE_BUTTONS..] != want[EDITABLE_BUTTONS..] {
+        let now = self.buttons(profile)?;
+        if now.len() != want.len() || now[keys..] != want[keys..] {
             return invalid("滚轮不支持改键");
         }
-        let mut changed: Vec<usize> = (0..EDITABLE_BUTTONS).filter(|&i| now[i] != want[i]).collect();
-        let max_dpi = self.0.product().max_dpi;
-        if !changed.iter().all(|&i| record_ok(&want[i], max_dpi)) {
+        let mut changed: Vec<usize> = (0..keys).filter(|&i| now[i] != want[i]).collect();
+        let product = self.0.product();
+        if !changed.iter().all(|&i| record_ok(&want[i], product)) {
             return invalid("按键动作无效");
         }
         // 先写会变成左键的，保证任何时刻断开都还有左键可用
         changed.sort_by_key(|&i| !is_left_click(&want[i]));
         for i in changed {
-            let id = BUTTON_IDS[i];
+            let id = product.button_ids()[i];
             let mut put = |r: &Record| -> Result<()> {
-                self.cmd(0x02, 0x0C, &[&[1, id, 0], &r[..]].concat())?;
-                check("按键", self.record(id)?, r)
+                self.cmd(0x02, 0x0C, &[&[profile, id, 0], &r[..]].concat())?;
+                check("按键", self.record(profile, id)?, r)
             };
             if let Err(e) = put(&want[i]) {
                 let _ = put(&now[i]);
