@@ -108,7 +108,7 @@ impl Sim {
             }
             (0x04, 0x86) => a = self.dpi,
             (0x04, 0x06) => self.dpi = a,
-            (0x07, 0x80) => a[1] = 212,
+            (0x07, 0x80) => a[1] = 171,
             (0x07, 0x84) => a[1] = self.wired as u8,
             (0x07, 0x83) => a[..2].copy_from_slice(&self.power[..2]),
             (0x07, 0x03) if u16::from_be_bytes([a[0], a[1]]) < 15 => return Err(3),
