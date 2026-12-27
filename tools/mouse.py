@@ -1,5 +1,5 @@
 """离线渲染 Viper V4 Pro 的产品图：按外形尺寸建高度场，再打光。
-用法：python tools/mouse.py panel/ui/img [top-white under-black …]，需要 numpy、scipy、pillow。
+用法：python tools/mouse.py panel/ui/img/viper-v4 [top-white under-black …]，需要 numpy、scipy、pillow。
 联名款只画机身，上面的图案有版权，由面板从官网下载（见 panel/src/art.rs）。
 单位都是毫米。俯视图 x 以中线为 0、向右，y 从主键前端往后。"""
 import os

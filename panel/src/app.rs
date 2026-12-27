@@ -2,7 +2,7 @@
 //! 按“应用”才写鼠标，重新写入传感器、清除自定义设置和刷机会立即执行。
 use crate::{art, mouse::*, patch::{Firmware, Package, version_string}, worker::*};
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel, winit_030::{EventResult, WinitWindowAccessor, winit}};
-use std::{cell::RefCell, path::Path, rc::Rc, result::Result, sync::mpsc::*};
+use std::{cell::{Cell, RefCell}, path::Path, rc::Rc, result::Result, sync::mpsc::*};
 use vv4_firmware::{Slot, flag, trio};
 
 slint::include_modules!();
@@ -27,6 +27,10 @@ struct App {
     /// 上次读到设置的是哪款鼠标，是不是有线
     link: Option<(&'static Product, bool)>,
     demo: Option<bool>,
+    /// 界面上现在画的是哪个外观
+    look: Cell<Option<art::Key>>,
+    /// 下载来的图案，以及它属于哪个外观
+    art: Option<(art::Key, slint::Image)>,
     /// 关掉自定义传感器设置之前调好的值，再打开时放回来
     parked: Option<Slot>,
     /// 抬起降到落下以下时，落下被临时压低；这里记着原来的值，抬起升回去时还原
@@ -161,6 +165,8 @@ impl App {
             split: false,
             link: None,
             demo,
+            look: Cell::default(),
+            art: None,
             parked: None,
             land: None,
             updater: has_updater(&PRODUCTS[0]),
@@ -230,11 +236,9 @@ impl App {
                 self.busy = None;
                 self.updater = has_updater(self.product());
             }
-            Msg::Art(edition, layer) => {
-                let Some(ui) = self.ui.upgrade() else { return };
-                let s = ui.global::<S>();
-                s.set_art(slint::Image::from_rgba8_premultiplied(layer));
-                s.set_art_for(edition.into());
+            Msg::Art(key, layer) => {
+                self.art = Some((key, slint::Image::from_rgba8_premultiplied(layer)));
+                self.look.take(); // 重画一次，把图案叠上去
             }
         }
     }
@@ -568,7 +572,18 @@ impl App {
         s.set_demo(self.demo.is_some());
         s.set_trouble(self.device.as_ref().err().map(|e| if e.is_empty() { "正在连接…" } else { e }).unwrap_or_default().into());
         s.set_loaded(*b != Settings::default());
-        s.set_edition(info.and_then(|i| i.edition).map_or(-1, Into::into));
+        let look = info.map(|i| (i.product.wired, i.edition));
+        if let Some(key) = look
+            && self.look.replace(look) != look
+        {
+            let look = art::look(key);
+            s.set_top(look.top());
+            s.set_under(look.under());
+            s.set_art(self.art.as_ref().filter(|a| a.0 == key).map(|a| a.1.clone()).unwrap_or_default());
+            s.set_spots(Rc::new(look.shape.spots().collect::<VecModel<_>>()).into());
+            s.set_sensor(look.shape.sensor);
+            s.set_under_edge(look.shape.edge);
+        }
         let product = self.product();
         s.set_model(self.link.map_or("", |l| l.0.name).into());
         s.set_trio(product.trio);
@@ -1375,27 +1390,29 @@ mod tests {
         }
     }
 
-    /// 界面上的鼠标跟着真鼠标的外观走，断开或读不到就不画
+    /// 界面上的鼠标跟着真鼠标的外观走，断开就不画
     #[test]
     fn edition_follows_mouse() {
         let t = Desk::new();
-        let shown = || t.ui.global::<S>().get_edition();
+        let s = || t.ui.global::<S>();
+        let shown = || s().get_pictured().then(|| t.app.borrow().look.get().unwrap().1);
         let seen = |edition| {
             let Msg::State(Ok(mut s)) = state(true) else { unreachable!() };
             s.info.edition = edition;
             t.receive(Msg::State(Ok(s)));
         };
-        assert_eq!(shown(), 0);
-        seen(Some(130));
-        assert_eq!(shown(), 130);
+        assert_eq!(shown(), Some(0));
+        seen(130);
+        assert_eq!(shown(), Some(130));
         t.receive(Msg::State(Err("没有找到".into())));
-        assert_eq!(shown(), -1);
-        seen(Some(130));
-        seen(None);
-        assert_eq!(shown(), -1);
-        t.receive(Msg::Art(131, crate::art::Layer::new(534, 906)));
-        let s = t.ui.global::<S>();
-        assert_eq!((s.get_art_for(), s.get_art().size().width), (131, 534));
+        assert_eq!(shown(), None);
+        // 图案下载好就叠上去，而且只叠在它自己那款上
+        seen(131);
+        assert_eq!(s().get_art().size().width, 0);
+        t.receive(Msg::Art((0x00E5, 131), crate::art::Layer::new(534, 906)));
+        assert_eq!(s().get_art().size().width, 534);
+        seen(130);
+        assert_eq!(s().get_art().size().width, 0);
     }
 
     /// 演示里改的东西不能带到真鼠标上，反过来也一样

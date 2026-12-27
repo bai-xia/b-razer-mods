@@ -134,7 +134,7 @@ fn viper_v3_pro() {
         (sim.product, sim.rate) = (&PRODUCTS[1], 8);
         let mut m = Mouse(&mut sim);
         let info = m.info().unwrap();
-        assert_eq!((info.product.name, info.max_rate, info.edition), ("Viper V3 Pro", if wired { 1000 } else { 8000 }, None));
+        assert_eq!((info.product.name, info.max_rate, info.edition), ("Viper V3 Pro", if wired { 1000 } else { 8000 }, 0));
         let now = m.settings();
         assert_eq!((now.leds, now.slot), (None, None));
         let rate = |hz| Settings { rate: Some(hz), ..now.clone() };
@@ -635,7 +635,7 @@ fn end_to_end(wired: bool, patched: bool) {
     let mut m = Mouse(&mut emu);
     let info = m.info().unwrap();
     assert_eq!(info.version, if patched { vv4_firmware::VERSION } else { [1, 4, 1] });
-    assert_eq!(info.edition, Some(0));
+    assert_eq!(info.edition, 0);
     let now = m.settings();
     assert_eq!(now.slot, patched.then_some(Slot::EMPTY));
     assert_eq!(now.rate, Some(1000));

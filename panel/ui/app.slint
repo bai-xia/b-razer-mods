@@ -14,6 +14,8 @@ export enum Act {
 // 传感器页右边的对照表
 export struct Compare { name: string, stock: string, now: string }
 export struct Speed { x: int, y: int }
+// 鼠标图上的一个键，单位毫米，从图的左上角量：键的范围，和引线落在哪
+export struct Spot { mask: image, x: float, y: float, w: float, h: float, dot-x: float, dot-y: float }
 export struct KeyInfo {
     name: string, action: int, text: string, stock: bool, stock-text: string, was: string, note: string,
     keyboard: bool, ctrl: bool, shift: bool, alt: bool, win: bool, usage: int
@@ -30,9 +32,13 @@ export global S {
     in property <bool> demo;
     in property <string> trouble;       // 没连上的原因，空表示连着
     in property <bool> loaded;          // 读到过设置
-    in property <int> edition: -1;      // 雷蛇的外观编号，-1 是没读到，这时不画鼠标
+    out property <bool> pictured: trouble == "";    // 连着鼠标才画它
+    in property <image> top;
+    in property <image> under;
     in property <image> art;            // 联名款的图案，和机身图一样大；下载好才有
-    in property <int> art-for: -1;      // 图案属于哪个编号
+    in property <[Spot]> spots;         // 六个键在图上的位置，最后一个在底面图上
+    in property <float> sensor;         // 底面图上传感器的高度，毫米
+    in property <float> under-edge;     // 底面图上，引线接上的那一行（85 毫米处）机身的右边缘，毫米
     in property <bool> wired;
     in property <int> charge: -1;
     in property <bool> charging;
@@ -194,30 +200,16 @@ component Shot inherits Image {
     // 渲染时每个点只取邻近几个像素，缩得多了细线会断，所以先按屏幕上的实际大小缩好
     protected pure function fitted(im: image) -> image { return S.shrink(im, w, h); }
     source: fitted(full);
-    visible: S.edition >= 0;
+    visible: S.pictured;
     image-fit: fill;
     width: w * 1phx;
     height: h * 1phx;
 }
-// 按鼠标的外观编号选图，不认识的当黑色款
 component TopShot inherits Shot {
-    full: S.edition == 128 ? @image-url("img/top-white.png")
-        : S.edition == 129 ? @image-url("img/top-carbon.png")
-        : S.edition == 130 ? @image-url("img/top-green.png")
-        : S.edition == 131 ? @image-url("img/top-faker.png")
-        : S.edition == 132 ? @image-url("img/top-purple.png")
-        : S.edition == 133 ? @image-url("img/top-pixel.png")
-        : @image-url("img/top-black.png");
-    Image { width: 100%; height: 100%; image-fit: fill; source: root.fitted(S.art); visible: S.art-for == S.edition; }
+    full: S.top;
+    Image { width: 100%; height: 100%; image-fit: fill; source: root.fitted(S.art); }
 }
-component UnderShot inherits Shot {
-    full: S.edition == 128 ? @image-url("img/under-white.png")
-        : S.edition == 130 ? @image-url("img/under-green.png")
-        : S.edition == 131 ? @image-url("img/under-faker.png")
-        : S.edition == 132 ? @image-url("img/under-purple.png")
-        : S.edition == 133 ? @image-url("img/under-pixel.png")
-        : @image-url("img/under-black.png");
-}
+component UnderShot inherits Shot { full: S.under; }
 
 component Battery inherits Rectangle {
     width: 25px;
@@ -236,12 +228,12 @@ component Rail inherits Rectangle {
         HorizontalLayout {
             height: 88px;
             spacing: 8px;
-            padding-left: S.edition < 0 ? 12px : 0;
-            if S.edition >= 0: TopShot { k: 0.58px; }
+            padding-left: !S.pictured ? 12px : 0;
+            if S.pictured: TopShot { k: 0.58px; }
             VerticalLayout {
                 alignment: center;
                 spacing: 4px;
-                if S.model != "": Text { text: S.model; font-size: 16px; font-weight: 700; color: T.text; }
+                if S.model != "": Text { text: S.model; font-size: S.model.character-count > 14 ? 13px : 16px; font-weight: 700; color: T.text; }
                 HorizontalLayout {
                     alignment: start;
                     spacing: 6px;
@@ -544,7 +536,7 @@ component Closeup inherits Rectangle {
         y: -15px;
         height: parent.height + 15px;
         clip: true;
-        UnderShot { k: 2.5px; y: -82px; }
+        UnderShot { k: 2.5px; y: 103.5px - S.sensor * 2.5px; }
         Rectangle { y: parent.height - 56px; height: 56px; background: @linear-gradient(0deg, T.card, T.card.with-alpha(0)); }
     }
 }
@@ -552,7 +544,7 @@ component Closeup inherits Rectangle {
 // 传感器页右边：实测的扫描率，以及和原厂不同的项
 component Readout inherits Card {
     gap: 14px;
-    if S.edition >= 0: Closeup { }
+    if S.pictured: Closeup { }
     if S.trio && S.compare.length == 0: Hint { text: "和原厂一样"; }
     if !S.trio: VerticalLayout {
         spacing: 2px;
@@ -704,7 +696,7 @@ component Offer inherits Scroll {
             alignment: start;
             Card {
                 width: ((root.width - 2 * T.gutter(root.width)) * 0.34).clamp(272px, 340px);
-                if S.edition >= 0: Closeup { }
+                if S.pictured: Closeup { }
                 VerticalLayout {
                     spacing: 8px;
                     Button { kind: primary; text: "刷机步骤"; clicked => { S.page = 1; } }
@@ -930,6 +922,16 @@ component Mask inherits Image {
     animate opacity { duration: 120ms; }
 }
 
+// 图上的一个键，指着它会亮。侧键和底部按键太小，范围放宽些
+component KeyArea inherits TouchArea {
+    in property <Spot> s;
+    in property <length> k;
+    x: (s.x + s.w / 2) * k - self.width / 2;
+    y: (s.y + s.h / 2) * k - self.height / 2;
+    width: max(s.w, 6) * k;
+    height: max(s.h, 9) * k;
+}
+
 // 从键画到设置框的引线，坐标相对页面
 component Lead inherits Path {
     in property <length> x0;
@@ -937,7 +939,7 @@ component Lead inherits Path {
     in property <length> x1;
     in property <length> y1;
     in property <bool> hot;
-    visible: S.edition >= 0;
+    visible: S.pictured;
     x: 0;
     y: 0;
     width: 100%;
@@ -953,7 +955,7 @@ component Dot inherits Rectangle {
     in property <bool> hot;
     in property <length> at-x;
     in property <length> at-y;
-    visible: S.edition >= 0;
+    visible: S.pictured;
     x: at-x - 4px;
     y: at-y - 4px;
     width: 8px;
@@ -984,52 +986,52 @@ component Keys inherits Scroll {
         property <length> side: ((self.width - 48px - art) / 2).clamp(150px, 270px);
         property <length> left: (self.width - 2 * side - art) / 2;
         property <length> right: self.width - left - side;
-        property <length> mid: left + side + 36px * fit + 32 * k;
+        property <length> mid: left + side + 33px * fit + 32 * k;
         property <length> top-x: mid - 44.5 * k;
         property <length> top-y: (self.height - 151.1 * k) / 2;
         property <length> step: (self.height - 194px) / 2;
         property <length> row1: 24px;
         property <length> row2: row1 + step;
         property <length> row3: row2 + step;
-        property <length> under-x: mid + 32 * k + 14px * fit - 12.5 * k2;
+        property <length> under-x: mid + 32 * k + 20px * fit - 12.5 * k2;
         property <length> under-y: row3 + 44px - 85 * k2;
-        pure function px(mm: float) -> length { return mid + mm * k; }
-        pure function py(mm: float) -> length { return top-y + (12 + mm) * k; }
+        pure function px(i: int) -> length { return top-x + S.spots[i].dot-x * k; }
+        pure function py(i: int) -> length { return top-y + S.spots[i].dot-y * k; }
 
         TopShot {
             k: board.k;
             x: board.top-x;
             y: board.top-y;
-            Mask { source: @image-url("img/key-left.png"); hot: f0.hot || t0.has-hover; changed-key: S.keys[0].was != ""; }
-            Mask { source: @image-url("img/key-right.png"); hot: f1.hot || t1.has-hover; changed-key: S.keys[1].was != ""; }
-            Mask { source: @image-url("img/key-wheel.png"); hot: f2.hot || t2.has-hover; changed-key: S.keys[2].was != ""; }
-            Mask { source: @image-url("img/key-back.png"); hot: f3.hot || t3.has-hover; changed-key: S.keys[3].was != ""; }
-            Mask { source: @image-url("img/key-front.png"); hot: f4.hot || t4.has-hover; changed-key: S.keys[4].was != ""; }
-            t0 := TouchArea { x: 16 * board.k; y: 14 * board.k; width: 28 * board.k; height: 58 * board.k; }
-            t1 := TouchArea { x: 45 * board.k; y: 14 * board.k; width: 28 * board.k; height: 58 * board.k; }
-            t2 := TouchArea { x: 39.5 * board.k; y: 27 * board.k; width: 10 * board.k; height: 21 * board.k; }
-            t4 := TouchArea { x: 11 * board.k; y: 53 * board.k; width: 6 * board.k; height: 18 * board.k; }
-            t3 := TouchArea { x: 11 * board.k; y: 72.5 * board.k; width: 6 * board.k; height: 20 * board.k; }
+            Mask { source: S.spots[0].mask; hot: f0.hot || t0.has-hover; changed-key: S.keys[0].was != ""; }
+            Mask { source: S.spots[1].mask; hot: f1.hot || t1.has-hover; changed-key: S.keys[1].was != ""; }
+            Mask { source: S.spots[2].mask; hot: f2.hot || t2.has-hover; changed-key: S.keys[2].was != ""; }
+            Mask { source: S.spots[3].mask; hot: f3.hot || t3.has-hover; changed-key: S.keys[3].was != ""; }
+            Mask { source: S.spots[4].mask; hot: f4.hot || t4.has-hover; changed-key: S.keys[4].was != ""; }
+            t0 := KeyArea { s: S.spots[0]; k: board.k; }
+            t1 := KeyArea { s: S.spots[1]; k: board.k; }
+            t2 := KeyArea { s: S.spots[2]; k: board.k; }
+            t4 := KeyArea { s: S.spots[4]; k: board.k; }
+            t3 := KeyArea { s: S.spots[3]; k: board.k; }
         }
         UnderShot {
             k: board.k2;
             x: board.under-x;
             y: board.under-y;
-            Mask { source: @image-url("img/key-dpi.png"); hot: f5.hot || t5.has-hover; changed-key: S.keys[5].was != ""; opacity: self.hot ? 0.8 : self.changed-key ? 0.6 : 0; }
-            t5 := TouchArea { x: 24 * board.k2; y: 69.5 * board.k2; width: 9 * board.k2; height: 10 * board.k2; }
+            Mask { source: S.spots[5].mask; hot: f5.hot || t5.has-hover; changed-key: S.keys[5].was != ""; opacity: self.hot ? 0.8 : self.changed-key ? 0.6 : 0; }
+            t5 := KeyArea { s: S.spots[5]; k: board.k2; }
         }
-        Lead { hot: f0.hot || t0.has-hover; x0: board.px(-17); y0: board.py(19); x1: board.left + board.side; y1: board.row1 + 44px; }
-        Lead { hot: f4.hot || t4.has-hover; x0: board.px(-30.2); y0: board.py(49.5); x1: board.left + board.side; y1: board.row2 + 44px; }
-        Lead { hot: f3.hot || t3.has-hover; x0: board.px(-30.2); y0: board.py(69); x1: board.left + board.side; y1: board.row3 + 44px; }
-        Lead { hot: f1.hot || t1.has-hover; x0: board.px(17); y0: board.py(14); x1: board.right; y1: board.row1 + 44px; }
-        Lead { hot: f2.hot || t2.has-hover; x0: board.px(0); y0: board.py(27); x1: board.right; y1: board.row2 + 44px; }
-        Lead { hot: f5.hot || t5.has-hover; x0: board.under-x + 76.5 * board.k2; y0: board.row3 + 44px; x1: board.right; y1: board.row3 + 44px; }
-        Dot { hot: f0.hot || t0.has-hover; at-x: board.px(-17); at-y: board.py(19); }
-        Dot { hot: f4.hot || t4.has-hover; at-x: board.px(-30.2); at-y: board.py(49.5); }
-        Dot { hot: f3.hot || t3.has-hover; at-x: board.px(-30.2); at-y: board.py(69); }
-        Dot { hot: f1.hot || t1.has-hover; at-x: board.px(17); at-y: board.py(14); }
-        Dot { hot: f2.hot || t2.has-hover; at-x: board.px(0); at-y: board.py(27); }
-        Dot { hot: f5.hot || t5.has-hover; at-x: board.under-x + 28.2 * board.k2; at-y: board.under-y + 74.2 * board.k2; }
+        Lead { hot: f0.hot || t0.has-hover; x0: board.px(0); y0: board.py(0); x1: board.left + board.side; y1: board.row1 + 44px; }
+        Lead { hot: f4.hot || t4.has-hover; x0: board.px(4); y0: board.py(4); x1: board.left + board.side; y1: board.row2 + 44px; }
+        Lead { hot: f3.hot || t3.has-hover; x0: board.px(3); y0: board.py(3); x1: board.left + board.side; y1: board.row3 + 44px; }
+        Lead { hot: f1.hot || t1.has-hover; x0: board.px(1); y0: board.py(1); x1: board.right; y1: board.row1 + 44px; }
+        Lead { hot: f2.hot || t2.has-hover; x0: board.px(2); y0: board.py(2); x1: board.right; y1: board.row2 + 44px; }
+        Lead { hot: f5.hot || t5.has-hover; x0: board.under-x + S.under-edge * board.k2; y0: board.row3 + 44px; x1: board.right; y1: board.row3 + 44px; }
+        Dot { hot: f0.hot || t0.has-hover; at-x: board.px(0); at-y: board.py(0); }
+        Dot { hot: f4.hot || t4.has-hover; at-x: board.px(4); at-y: board.py(4); }
+        Dot { hot: f3.hot || t3.has-hover; at-x: board.px(3); at-y: board.py(3); }
+        Dot { hot: f1.hot || t1.has-hover; at-x: board.px(1); at-y: board.py(1); }
+        Dot { hot: f2.hot || t2.has-hover; at-x: board.px(2); at-y: board.py(2); }
+        Dot { hot: f5.hot || t5.has-hover; at-x: board.under-x + S.spots[5].dot-x * board.k2; at-y: board.under-y + S.spots[5].dot-y * board.k2; }
 
         f0 := KeyField { index: 0; x: board.left; y: board.row1; width: board.side; }
         f4 := KeyField { index: 4; x: board.left; y: board.row2; width: board.side; }

@@ -13,8 +13,6 @@ pub struct Product {
     pub max_dpi: u16,
     /// 自带的接收器能到的最高回报率。1000 的那款只用旧的回报率命令。
     pub max_rate: u32,
-    /// 画了它的图
-    pub picture: bool,
     /// 接收器上有三个能分别设置的灯
     pub leds: bool,
     /// 有旋转角度和动态灵敏度
@@ -27,23 +25,23 @@ pub struct Product {
 pub static PRODUCTS: [Product; 5] = [
     Product {
         name: "Viper V4 Pro", wired: 0x00E5, receiver: 0x00E6, max_dpi: 50000, max_rate: 8000,
-        picture: true, leds: true, tuning: true, trio: false, firmware: Some(&patch::VIPER_V4_PRO),
+        leds: true, tuning: true, trio: false, firmware: Some(&patch::VIPER_V4_PRO),
     },
     Product {
         name: "Viper V3 Pro", wired: 0x00C0, receiver: 0x00C1, max_dpi: 35000, max_rate: 8000,
-        picture: false, leds: false, tuning: true, trio: true, firmware: Some(&patch::VIPER_V3_PRO),
+        leds: false, tuning: true, trio: true, firmware: Some(&patch::VIPER_V3_PRO),
     },
     Product {
         name: "DeathAdder V4 Pro", wired: 0x00BE, receiver: 0x00BF, max_dpi: 45000, max_rate: 8000,
-        picture: false, leds: true, tuning: true, trio: true, firmware: Some(&patch::DEATHADDER_V4_PRO),
+        leds: true, tuning: true, trio: true, firmware: Some(&patch::DEATHADDER_V4_PRO),
     },
     Product {
         name: "DeathAdder V3 Pro", wired: 0x00B6, receiver: 0x00B7, max_dpi: 30000, max_rate: 1000,
-        picture: false, leds: false, tuning: false, trio: true, firmware: Some(&patch::DEATHADDER_V3_PRO),
+        leds: false, tuning: false, trio: true, firmware: Some(&patch::DEATHADDER_V3_PRO),
     },
     Product {
         name: "DeathAdder V4 Pro\n碳纤维版", wired: 0x00EF, receiver: 0x00F0, max_dpi: 50000, max_rate: 8000,
-        picture: false, leds: true, tuning: true, trio: false, firmware: None,
+        leds: true, tuning: true, trio: false, firmware: None,
     },
 ];
 impl PartialEq for Product {
@@ -354,8 +352,8 @@ pub struct Info {
     /// 现在这种连接能用的最高回报率
     pub max_rate: u32,
     pub version: [u8; 3],
-    /// 雷蛇的外观编号，没画图的型号不读：0 黑 128 白 129 碳纤维 130 电竞绿 131 Faker 132 紫 133 宝可梦像素
-    pub edition: Option<u8>,
+    /// 雷蛇的外观编号，每个编号的样子见 art.rs；读不到当成黑色
+    pub edition: u8,
     pub receiver: Option<[u8; 3]>,
     pub battery: Option<u8>,
     pub charging: Option<bool>,
@@ -429,7 +427,7 @@ impl Mouse<'_> {
             wired: self.0.wired(),
             max_rate: if self.old_rate() { 1000 } else { product.max_rate },
             version: [v[0], v[1], v[2]],
-            edition: if product.picture { self.cmd(0x00, 0x86, &[0; 3]).ok().map(|a| a[1]) } else { None },
+            edition: self.cmd(0x00, 0x86, &[0; 3]).map_or(0, |a| a[1]),
             receiver: self.receiver(0x00, 0x93, &[0; 8]).ok().map(|a| [a[0], a[1], a[2]]),
             battery: self.cmd(0x07, 0x80, &[0; 2]).ok().map(|a| percent(a[1])),
             charging: self.cmd(0x07, 0x84, &[0; 2]).ok().map(|a| a[1] != 0),

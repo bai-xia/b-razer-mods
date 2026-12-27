@@ -1,6 +1,6 @@
 //! 后台线程：独占 HID，界面只通过消息与它交互。刷机也在这里等待，因此刷机期间不会有任何 HID 读写。
 use crate::{art, hid, mouse::*, patch::{self, Firmware}, sim::Sim};
-use std::{fs, path::{Path, PathBuf}, process::Command, sync::{Arc, atomic::{AtomicBool, AtomicU8, Ordering::Relaxed}, mpsc::*}, thread::sleep, time::Duration};
+use std::{fs, path::{Path, PathBuf}, process::Command, sync::{Arc, Mutex, atomic::{AtomicBool, Ordering::Relaxed}, mpsc::*}, thread::sleep, time::Duration};
 
 pub enum Job {
     /// 接收器发来通知：鼠标连上或断开了
@@ -26,8 +26,8 @@ pub enum Msg {
     /// Err = 没连上，附原因
     State(std::result::Result<Box<State>, String>),
     Done(std::result::Result<String, String>),
-    /// 这个外观编号的图案准备好了
-    Art(u8, art::Layer),
+    /// 这个外观的图案准备好了
+    Art(art::Key, art::Layer),
 }
 
 enum Port {
@@ -64,8 +64,8 @@ struct Worker {
     events: Sender<Msg>,
     /// 有新消息时叫醒界面
     wake: Arc<dyn Fn() + Send + Sync>,
-    /// 最近一次去取图案的外观编号，0 是还没取过；没取到也不再试，等下次启动
-    art: Arc<AtomicU8>,
+    /// 最近一次去取的是哪个外观的图案；没取到也不再试，等下次启动
+    art: Arc<Mutex<art::Key>>,
     /// 已经有一个 `Job::Changed` 在排队。连按几下只读一次
     changed: Arc<AtomicBool>,
 }
@@ -187,18 +187,18 @@ impl Worker {
             let want = expected_mode(s.settings.rate?, s.info.wired, s.settings.slot?);
             s.sensor.filter(|&regs| classify(regs) != Some(want))
         });
-        let art = state.as_ref().ok().and_then(|s| art::find(s.info.edition?));
+        let art = state.as_ref().ok().and_then(|s| art::find((s.info.product.wired, s.info.edition)));
         self.send(Msg::State(state));
         if let Some(art) = art
-            && self.art.swap(art.edition, Relaxed) != art.edition
+            && std::mem::replace(&mut *self.art.lock().unwrap(), art.key) != art.key
         {
             let (events, wake, latest) = (self.events.clone(), self.wake.clone(), self.art.clone());
             std::thread::spawn(move || {
                 // 下载期间可能换了另一只鼠标，别盖掉它的图案
                 if let Some(layer) = art.load()
-                    && latest.load(Relaxed) == art.edition
+                    && *latest.lock().unwrap() == art.key
                 {
-                    let _ = events.send(Msg::Art(art.edition, layer));
+                    let _ = events.send(Msg::Art(art.key, layer));
                     wake();
                 }
             });
