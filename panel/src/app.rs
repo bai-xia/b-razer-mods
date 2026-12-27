@@ -36,7 +36,7 @@ pub fn run(demo: Option<bool>) -> Result<(), slint::PlatformError> {
     let ui = Main::new()?;
     let wake = ui.as_weak();
     let (jobs, events) = spawn(demo, move || _ = wake.upgrade_in_event_loop(|ui| ui.global::<S>().invoke_poll()));
-    let app = App::attach(&ui, jobs, events, demo);
+    App::attach(&ui, jobs, events, demo);
     // 标题栏跟着界面的颜色走，只有 Windows 11 支持
     let bar = ui.as_weak();
     ui.global::<S>().on_paint(move |back, text, line| {
@@ -71,19 +71,16 @@ pub fn run(demo: Option<bool>) -> Result<(), slint::PlatformError> {
         }
         match e {
             WindowEvent::ModifiersChanged(m) => mods = m.state(),
-            WindowEvent::KeyboardInput { event, .. } if mods.control_key() && event.state.is_pressed() => {
-                let is = |name: &str, code| {
-                    event.logical_key.to_text().is_some_and(|t| t.eq_ignore_ascii_case(name)) || event.physical_key == PhysicalKey::Code(code)
-                };
-                match mods.shift_key() {
-                    true if is("r", KeyCode::KeyR) => act(&app, Act::Rescue, 0),
-                    false if is("s", KeyCode::KeyS) => {
-                        // 先让正在打字的数值框收尾，下一轮事件再应用，写进去的才是框里显示的值
-                        _ = shown.upgrade_in_event_loop(|ui| ui.invoke_commit());
-                        _ = shown.upgrade_in_event_loop(|ui| ui.global::<S>().invoke_act(Act::Apply, 0));
-                    }
-                    _ => return EventResult::Propagate,
-                }
+            WindowEvent::KeyboardInput { event, .. }
+                if mods.control_key()
+                    && !mods.shift_key()
+                    && event.state.is_pressed()
+                    && (event.logical_key.to_text().is_some_and(|t| t.eq_ignore_ascii_case("s"))
+                        || event.physical_key == PhysicalKey::Code(KeyCode::KeyS)) =>
+            {
+                // 先让正在打字的数值框收尾，下一轮事件再应用，写进去的才是框里显示的值
+                _ = shown.upgrade_in_event_loop(|ui| ui.invoke_commit());
+                _ = shown.upgrade_in_event_loop(|ui| ui.global::<S>().invoke_act(Act::Apply, 0));
                 return EventResult::PreventDefault;
             }
             _ => {}
@@ -107,7 +104,7 @@ fn choose(app: &Shared, what: Act) {
     let Some(ui) = app.borrow().ui.upgrade().filter(|_| app.borrow().busy.is_none()) else { return };
     let dialog = rfd::AsyncFileDialog::new().set_parent(&ui.window().window_handle());
     let app = app.clone();
-    app.borrow_mut().busy = Some("请在打开的窗口里选择文件"); // 免得连点两下打开两个
+    app.borrow_mut().busy = Some("请选择文件"); // 免得连点两下打开两个
     app.borrow().sync();
     let _ = slint::spawn_local(async move {
         let json = |d: rfd::AsyncFileDialog| d.add_filter("设置", &["json"]);
@@ -189,10 +186,6 @@ impl App {
 
     fn start(&mut self, job: Job) {
         self.busy = Some("处理中…");
-        if matches!(job, Job::ClearSlot) {
-            self.parked = self.draft.slot.filter(Slot::active).or(self.parked);
-            self.draft.slot = self.base.slot; // 否则没应用的旧改动会在下次“应用”时把槽写回去
-        }
         let _ = self.jobs.send(job);
     }
 
@@ -237,7 +230,7 @@ impl App {
 
     /// 正在做的事很快就完，期间可以继续改草稿：读完后 follow 会留住这些改动
     fn brief(&self) -> bool {
-        self.busy.is_none_or(|b| ["处理中…", "正在读取…", "正在写入…", "正在清除…"].contains(&b))
+        self.busy.is_none_or(|b| ["处理中…", "正在读取…", "正在写入…"].contains(&b))
     }
 
     fn act(&mut self, what: Act, i: usize) {
@@ -261,7 +254,6 @@ impl App {
                     self.start(Job::ReapplyLod(l));
                 }
             }
-            Act::Rescue => self.start(Job::ClearSlot),
             Act::AddStage => {
                 if let Some(d) = self.draft.dpi.as_mut().filter(|d| d.stages.len() < 5) {
                     d.stages.push(Stage { x: 1600, y: 1600, extra: 1600 });
@@ -342,14 +334,14 @@ impl App {
     fn import(&mut self, path: &Path) {
         let read = std::fs::read_to_string(path).map_err(|e| e.to_string());
         self.message = match read.and_then(|t| serde_json::from_str::<Settings>(&t).map_err(|e| e.to_string())) {
-            Ok(file) if file.curve.as_ref().is_some_and(|c| !curve_ok(c)) => Err("导入失败：自定义曲线数据无效".into()),
+            Ok(file) if file.curve.as_ref().is_some_and(|c| !curve_ok(c)) => Err("导入失败：曲线数据无效".into()),
             Ok(file) if file == Settings::default() || file.rate.is_some_and(|hz| RATES.iter().all(|r| r.0 != hz)) => {
-                Err("导入失败：文件里没有可用的设置，或回报率无效".into())
+                Err("导入失败：文件无效".into())
             }
             Ok(file) => {
                 self.draft.import(&file);
                 self.settle();
-                Ok("已导入，读不到的项目已跳过，检查后再应用".into())
+                Ok("已导入，点“应用”写入鼠标".into())
             }
             Err(e) => Err(format!("导入失败：{e}")),
         };
@@ -703,10 +695,10 @@ impl App {
             let want = expected_mode(rate, d.info.wired, saved);
             let got = classify(regs);
             if regs[3] == LOW_POWER && saved.active() {
-                notice = "低电量模式中，扫描率和帧同步不生效。把回报率调到 1000 Hz 以上，或把低电量阈值调到当前电量以下即可退出。".into();
+                notice = "低电量模式中，扫描率和帧同步不生效。把回报率调到 1000 以上，或调低低电量阈值可退出".into();
             } else if got != Some(want) {
-                let key = if d.settings.buttons.as_ref().is_none_or(|b| keeps_power_off(&b[5])) { "" } else { "先把底部 DPI 键改回“DPI 循环”并应用，再" };
-                notice = format!("重启鼠标后生效：{key}拔掉数据线，长按底部 DPI 键关机，等 5 秒再开机");
+                let key = if d.settings.buttons.as_ref().is_none_or(|b| keeps_power_off(&b[5])) { "" } else { "先把底部 DPI 键改回“DPI 循环”，再" };
+                notice = format!("重启鼠标后生效：{key}拔线，长按底部 DPI 键关机，5 秒后开机");
             }
         }
         s.set_sensor_notice(notice.into());
@@ -1059,10 +1051,6 @@ mod tests {
         let t = Desk::new();
         let app = || t.app.borrow_mut();
         app().draft.sleep_s = Some(900);
-        app().draft.slot = Some(Slot::STOCK);
-        app().act(Act::Rescue, 0); // 救援后不能再把没应用的槽写回去
-        assert!(matches!(t.sent.try_recv(), Ok(Job::ClearSlot)));
-        assert_eq!(t.edited(), ["自动休眠"]);
         // 没应用的回报率不跟到另一种连接上，中间断开过也一样；其他改动保留
         for gap in [false, true] {
             t.receive(state(false));
@@ -1197,7 +1185,7 @@ mod tests {
         };
         flash();
         assert!(t.sent.try_recv().is_err());
-        assert_eq!(t.find(BUTTON, "清除传感器设置").accessible_enabled(), Some(false));
+        assert_eq!(t.find(BUTTON, "更换…").accessible_enabled(), Some(false));
         t.key(Key::Return); // 焦点默认在“取消”上
         assert!(t.sent.try_recv().is_err() && t.app.borrow().confirm.is_none());
         flash();

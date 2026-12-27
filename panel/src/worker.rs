@@ -10,7 +10,6 @@ pub enum Job {
     Demo(Option<bool>),
     Apply { wired: bool, now: Box<Settings>, want: Box<Settings> },
     ReapplyLod(Lod),
-    ClearSlot,
     DownloadUpdater,
     UseUpdater(PathBuf),
     Flash(patch::Package),
@@ -185,10 +184,10 @@ impl Worker {
                 // 改动是按另一种连接的设置做的话，回报率会写错地方
                 self.mouse().and_then(|mut m| {
                     if m.0.wired() != wired {
-                        return Err("连接方式变了，请检查后重新应用".into());
+                        return Err("连接方式变了，请重新应用".into());
                     }
                     match m.apply(&now, &want) {
-                        Ok(done) if done.is_empty() => Ok("没有需要写入的更改".into()),
+                        Ok(done) if done.is_empty() => Ok("没有更改".into()),
                         Ok(_) => Ok("已写入".into()),
                         Err((done, e)) if done.is_empty() => Err(text(e)),
                         Err((done, e)) => Err(format!("{e}（已写入：{}；其余未写）", done.join("、"))),
@@ -198,22 +197,13 @@ impl Worker {
             Job::ReapplyLod(l) => {
                 self.mouse().and_then(|mut m| m.set_lod(&l).map_err(text)).map(|_| "抬起高度已重新生效".into())
             }
-            Job::ClearSlot => {
-                self.send(Msg::Busy("正在清除…"));
-                match &mut self.port {
-                    Some(Port::Sim(s)) => {
-                        Mouse(&mut **s).clear_slot().map_err(text).map(|_| "只清除了模拟鼠标。要清除真鼠标，请先退出演示。".into())
-                    }
-                    _ => rescue().map(|_| "已清除，请拔掉数据线，关机 5 秒以上再打开".into()),
-                }
-            }
             Job::DownloadUpdater => {
                 self.send(Msg::Busy("正在下载更新器…"));
                 download_updater().map(|_| "更新器已下载".into())
             }
             Job::UseUpdater(path) => use_updater(&path).map(|_| "更新器校验通过".into()),
             Job::Flash(pkg) => {
-                self.send(Msg::Busy("请在更新器窗口里操作，关闭后自动继续"));
+                self.send(Msg::Busy("等待更新器关闭…"));
                 match &self.port {
                     Some(Port::Sim(_)) => Err("演示模式不能刷机".into()),
                     _ => flash(pkg).and_then(|before| verify_flash(pkg, before)),
@@ -223,19 +213,6 @@ impl Worker {
         self.refresh();
         self.send(Msg::Done(result));
     }
-}
-
-/// 清空高级传感器设置：逐个尝试所有接口，任意一个成功即可。
-pub fn rescue() -> std::result::Result<(), String> {
-    let mut last = "没有找到鼠标".to_string();
-    for mut h in hid::discover() {
-        match Mouse(&mut h).clear_slot() {
-            Ok(()) => return Ok(()),
-            Err(Error::Status(3 | 5)) => last = "鼠标拒绝了清除命令：没打固件补丁，或保存失败，请重试".into(),
-            Err(e) => last = e.to_string(),
-        }
-    }
-    Err(last)
 }
 
 /// 面板是窗口程序，不加这个标志会闪出控制台窗口。
@@ -284,7 +261,7 @@ fn download_updater() -> std::result::Result<(), String> {
 fn flash(pkg: patch::Package) -> std::result::Result<[u8; 3], String> {
     let mut found = hid::discover();
     if !found.iter().any(|h| h.wired()) {
-        return Err("刷机必须用数据线直连鼠标".into());
+        return Err("请用数据线连接鼠标".into());
     }
     if found.iter().any(|h| !h.wired()) {
         return Err("请先拔掉接收器".into());
@@ -292,16 +269,16 @@ fn flash(pkg: patch::Package) -> std::result::Result<[u8; 3], String> {
     let (before, patched) = found
         .iter_mut()
         .find_map(|h| Some((Mouse(h).info().ok()?.version, Mouse(h).slot().is_ok())))
-        .ok_or("读不到鼠标固件版本，没有刷入")?;
+        .ok_or("读不到固件版本")?;
     // 刷机包的版本号被抬高了，更新器自己不会再拦住“用旧固件覆盖更新的官方固件”
     if before > [1, 4, 1] && !patched {
         let v = patch::version_string(before);
-        return Err(format!("只支持 v1.04.01，鼠标现在是 v{v}，没有刷入"));
+        return Err(format!("不支持固件 v{v}"));
     }
     let tasks = hidden("tasklist.exe").args(["/FO", "CSV", "/NH"]).output().map_err(io("检查 Synapse 失败"))?;
     let tasks = String::from_utf8_lossy(&tasks.stdout);
-    if let Some(name) = ["Razer Synapse 3.exe", "RazerAppEngine"].iter().find(|n| tasks.contains(*n)) {
-        return Err(format!("请先从托盘退出雷蛇软件（{name} 正在运行）"));
+    if ["Razer Synapse 3.exe", "RazerAppEngine"].iter().any(|n| tasks.contains(n)) {
+        return Err("请先从托盘退出 Razer Synapse".into());
     }
     let updater = fs::read(updater_path()).map_err(io("请先准备官方更新器"))?;
     let exe = data_dir().join(pkg.file_name());
@@ -313,7 +290,7 @@ fn flash(pkg: patch::Package) -> std::result::Result<[u8; 3], String> {
     let _ = fs::remove_dir_all(&trash);
     let missing = |r: std::io::Result<()>| match r {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        r => r.map_err(io("上次的更新器还没退出，请先关闭它")),
+        r => r.map_err(io("请先关闭上次的更新器")),
     };
     missing(fs::rename(temp(""), &trash))?;
     let _ = fs::remove_dir_all(&trash);
@@ -331,17 +308,15 @@ fn verify_flash(pkg: patch::Package, before: [u8; 3]) -> std::result::Result<Str
         if let Some(i) = info {
             let now = patch::version_string(i.version);
             return if i.version == before && before == pkg.device_version() {
-                Ok(format!(
-                    "刷入前后都是 v{now}，请确认更新器没报失败，且今天的日志里有“Upgrade success.”：%APPDATA%\\Razer\\CFU\\Logs\\ViperV4ProCFU"
-                ))
+                Ok(format!("刷入前后都是 v{now}，以更新器的提示为准"))
             } else if i.version == pkg.device_version() {
-                Ok(format!("刷入成功，鼠标固件是 v{now}"))
+                Ok(format!("刷入成功：v{now}"))
             } else {
-                Err(format!("没有刷入，鼠标固件仍是 v{now}"))
+                Err(format!("没有刷入，仍是 v{now}"))
             };
         }
     }
-    Err("鼠标没有重新连上，请重新插拔数据线".into())
+    Err("鼠标未连接".into())
 }
 
 fn run_elevated(exe: &std::path::Path) -> std::result::Result<(), String> {

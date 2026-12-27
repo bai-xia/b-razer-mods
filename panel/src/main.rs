@@ -17,7 +17,6 @@ b-razer-mods：雷蛇鼠标的固件补丁，以及官方调不了的设置，�
   b-razer-mods                               打开图形界面
   b-razer-mods demo [stock]                  用模拟鼠标打开图形界面（加 stock 则模拟原厂固件）
   b-razer-mods status                        显示鼠标状态与全部设置（JSON）
-  b-razer-mods clear                         救援：清除自定义传感器设置
   b-razer-mods build <官方更新器.exe> <目录>  只生成补丁包和回滚包，不刷机
   b-razer-mods image <官方更新器.exe> <文件>  导出打过补丁的固件镜像，供 tools/emu.py 离机验证";
 
@@ -72,7 +71,6 @@ fn cli(args: &[&str]) -> Result<String, String> {
             }
             Err(last)
         }
-        ["clear"] => worker::rescue().map(|_| "已清除，请拔掉数据线，关闭鼠标电源 5 秒以上再打开".into()),
         ["build", updater, dir] => {
             let updater = read(updater)?;
             let mut out = vec![];

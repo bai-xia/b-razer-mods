@@ -174,8 +174,7 @@ GREEN = Paint(np.array([.002, 1, .002]), COOL * 0, (.109, (.253, (.10, -.22, .97
 PURPLE = Paint(np.array([1.9, .62, 2.15]), COOL * 0, (.0078, *pair(.24, (.31, -.31, .90), 80), (.880, (0, -.60, .80), 78.6), (.021, (0, .03, 1), 14.6)), .06)
 GOLD = Paint(lin('CDA768'), lin('FFE9BE'))
 SILVER = Paint(COOL, COOL * 0, (.082, *pair(1.585, (.33, -.32, .89), 72), (.379, (0, -.49, .87), 32.5), *pair(.173, (.55, .05, .83), 15.5)), .03)
-
-STEEL = Paint(lin('B4B5B6'), COOL)               # 银色款的底板没有金属漆
+SATIN = Paint(lin('C4C5C8'), COOL)      # 银色漆翻过来看：上面那组灯照不到底面，换普通打光
 INK = Paint(np.array([.86, 1, 1.32]), COOL * 0, (.004, *pair(.034, (.90, -.20, .40), 10), (.021, (0, -.30, .95), 20)), .03)     # 碳纤维款上的塑料件，黑里带蓝
 
 
@@ -198,7 +197,7 @@ FINISHES = {
     'green': Finish(GREEN, BLACK, BLACK, ('021A04', .95)),
     'faker': Finish(WHITE, GOLD, WHITE, wheel=(14, GOLD.color * 1.6)),
     'purple': Finish(PURPLE, BLACK, BLACK, ('0B0510', .95)),
-    'pixel': Finish(SILVER, SILVER, STEEL, wheel=(6, COOL)),
+    'pixel': Finish(SILVER, SILVER, BLACK, wheel=(6, COOL)),
 }
 
 # ---- 俯视图 ----
@@ -373,6 +372,8 @@ FLAT = [(28.3, 6), (28.1, 14.5), (27.8, 22), (27.2, 32), (26.3, 45), (26.0, 53),
 
 def under(name, out):
     f = FINISHES[name]
+    if f.body is SILVER:
+        f = f._replace(body=SATIN, side=SATIN)
     v = View(-32.5, 32.5, 0, 127.1)
     x, y = v.x, v.y
     black = f.base is BLACK

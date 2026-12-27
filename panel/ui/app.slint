@@ -7,7 +7,7 @@ export enum Item {
     dynamic, mode, threshold, node, action, modifier, usage
 }
 export enum Act {
-    refresh, apply, discard, import, export, dismiss, reapply, rescue, add-stage, remove-stage,
+    refresh, apply, discard, import, export, dismiss, reapply, add-stage, remove-stage,
     new-curve, use-curve, reset-key, reset-keys, download, browse, flash-stock, flash-custom, confirm, cancel,
     demo-custom, demo-stock, demo-off
 }
@@ -678,11 +678,6 @@ component Offer inherits Scroll {
                 width: ((root.width - 2 * T.gutter(root.width)) * 0.34).clamp(272px, 340px);
                 if S.edition >= 0: Closeup { }
                 VerticalLayout {
-                    spacing: 4px;
-                    Hint { text: "基于 v1.04.01，可以刷回原厂"; }
-                    Hint { text: "可能刷坏鼠标并失去保修"; color: T.warn; }
-                }
-                VerticalLayout {
                     spacing: 8px;
                     Button { kind: primary; text: "刷机步骤"; clicked => { S.page = 1; } }
                     if !S.demo: Button { text: "打开演示"; enabled: S.idle; clicked => { S.act(Act.demo-custom, 0); } }
@@ -1058,61 +1053,46 @@ component Firmware inherits Scroll {
     }
     content-height: all.preferred-height;
     edge: true;
-    all := HorizontalLayout {
+    all := VerticalLayout {
         x: T.gutter(root.width);
         width: root.width - 2 * self.x;
         padding-bottom: 20px;
         spacing: 14px;
-        VerticalLayout {
-            horizontal-stretch: 1;
-            spacing: 14px;
-            alignment: start;
-            Notice { text: S.demo ? "演示模式不能刷机" : "可能刷坏鼠标并失去保修"; }
-            Card {
-                gap: 18px;
-                Step {
-                    number: 1;
-                    name: "准备官方更新器";
-                    hint: S.updater ? "校验通过" : "版本 v1.04.01_r1，约 7.5 MB";
-                    done: S.updater;
-                    HorizontalLayout {
-                        alignment: start;
-                        spacing: 10px;
-                        if !S.updater: Button { kind: primary; text: "从官网下载"; enabled: S.idle; clicked => { S.act(Act.download, 0); } }
-                        Button { text: S.updater ? "更换…" : "选择文件…"; enabled: S.idle; clicked => { S.act(Act.browse, 0); } }
-                    }
-                }
-                Rule { }
-                Step {
-                    number: 2;
-                    name: "用数据线连接鼠标";
-                    hint: plugged ? "还要退出 Razer Synapse，拔掉接收器" : "退出 Razer Synapse，拔掉接收器";
-                    done: plugged;
-                }
-                Rule { }
-                Step {
-                    number: 3;
-                    name: "刷入固件";
-                    hint: "更新器里选右边的“鼠标”。进度过 90% 后，至少 60 秒内不要拔线。";
-                    Line {
-                        title: "原厂固件 v1.04.01";
-                        stock := Button { width: 104px; text: "刷入原厂…"; enabled: can; clicked => { second = false; S.act(Act.flash-stock, 0); } }
-                    }
-                    Line {
-                        title: "固件补丁 v6.94.20";
-                        custom := Button { width: 104px; kind: S.custom ? Kind.normal : Kind.primary; text: "刷入补丁…"; enabled: can; clicked => { second = true; S.act(Act.flash-custom, 0); } }
-                    }
+        alignment: start;
+        if S.demo: Notice { text: "演示模式不能刷机"; }
+        Card {
+            gap: 18px;
+            Step {
+                number: 1;
+                name: "准备官方更新器";
+                hint: S.updater ? "校验通过" : "版本 v1.04.01_r1，约 7.5 MB";
+                done: S.updater;
+                HorizontalLayout {
+                    alignment: start;
+                    spacing: 10px;
+                    if !S.updater: Button { kind: primary; text: "从官网下载"; enabled: S.idle; clicked => { S.act(Act.download, 0); } }
+                    Button { text: S.updater ? "更换…" : "选择文件…"; enabled: S.idle; clicked => { S.act(Act.browse, 0); } }
                 }
             }
-        }
-        VerticalLayout {
-            alignment: start;
-            Card {
-                width: ((root.width - 2 * T.gutter(root.width)) * 0.34).clamp(272px, 340px);
-                Group {
-                    title: "指针失控时";
-                    Hint { text: "在本窗口按 Ctrl+Shift+R，再拔线关机 5 秒"; }
-                    Button { text: "清除传感器设置"; enabled: S.idle; clicked => { S.act(Act.rescue, 0); } }
+            Rule { }
+            Step {
+                number: 2;
+                name: "用数据线连接鼠标";
+                hint: "退出 Razer Synapse，拔掉接收器";
+                done: plugged;
+            }
+            Rule { }
+            Step {
+                number: 3;
+                name: "刷入固件";
+                hint: "选择右边的“仅当接收器缺失时”";
+                Line {
+                    title: "原厂固件 v1.04.01";
+                    stock := Button { width: 104px; text: "刷入原厂…"; enabled: can; clicked => { second = false; S.act(Act.flash-stock, 0); } }
+                }
+                Line {
+                    title: "固件补丁 v6.94.20";
+                    custom := Button { width: 104px; kind: S.custom ? Kind.normal : Kind.primary; text: "刷入补丁…"; enabled: can; clicked => { second = true; S.act(Act.flash-custom, 0); } }
                 }
             }
         }
@@ -1140,8 +1120,6 @@ component Connect inherits Rectangle {
 component Bar inherits Rectangle {
     property <bool> idle: S.busy == "" && S.message == "" && S.pending == 0;
     property <bool> waiting: S.busy == "" && S.message == "" && S.pending > 0;
-    // 长消息都是还要用户自己确认的，所以缩小字号、给复制按钮、不打勾
-    property <bool> long: S.busy == "" && S.message.character-count > 60;
     height: 58px;
     if S.page == 1 ? !idle : S.loaded || S.message != "": Rectangle {
         background: T.rail;
@@ -1153,7 +1131,7 @@ component Bar inherits Rectangle {
             if S.busy != "": VerticalLayout { alignment: center; Busy { } }
             if S.busy == "" && S.message != "": VerticalLayout {
                 alignment: center;
-                Icon { source: S.failed || long ? @image-url("icon/warn.svg") : @image-url("icon/check.svg"); colorize: S.failed ? T.bad : long ? T.warn : T.accent; }
+                Icon { source: S.failed ? @image-url("icon/warn.svg") : @image-url("icon/check.svg"); colorize: S.failed ? T.bad : T.accent; }
             }
             VerticalLayout {
                 alignment: center;
@@ -1164,17 +1142,11 @@ component Bar inherits Rectangle {
                 say := Text {
                     text: S.busy != "" ? S.busy : S.message != "" ? (S.no-left ? "\{S.message}　至少保留一个左键" : S.message) : idle ? (S.trouble != "" ? "" : "已同步") : S.no-left ? "至少保留一个左键" : S.pending-text;
                     color: S.failed && S.busy == "" ? T.bad : idle ? T.dim : waiting && S.no-left ? T.warn : T.text;
-                    font-size: idle || long || waiting ? 12px : 14px;
+                    font-size: idle || waiting || (S.busy == "" && S.message.character-count > 60) ? 12px : 14px;
                     wrap: word-wrap;
                     overflow: elide;
                     max-height: 50px;
                 }
-            }
-            if S.busy == "" && S.message != "" && (S.failed || long): VerticalLayout {
-                alignment: center;
-                property <bool> copied;
-                all-text := TextInput { visible: false; width: 0px; height: 0px; text: S.message; changed text => { copied = false; } }
-                Button { kind: quiet; text: copied ? "已复制" : "复制"; enabled: S.idle; clicked => { all-text.select-all(); all-text.copy(); copied = true; } }
             }
             if S.busy == "" && S.message != "": VerticalLayout {
                 alignment: center;
