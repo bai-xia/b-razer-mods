@@ -12,7 +12,7 @@ mod worker;
 use std::{fs, path::Path, process::ExitCode};
 
 const HELP: &str = "\
-b-razer-mods：雷蛇鼠标的固件补丁，以及官方调不了的设置，目前支持 Viper V4 Pro
+b-razer-mods：雷蛇鼠标的固件补丁，以及官方调不了的设置，支持 Viper V4 Pro；Viper V3 Pro 只能调设置
 
   b-razer-mods                               打开图形界面
   b-razer-mods demo [stock]                  用模拟鼠标打开图形界面（加 stock 则模拟原厂固件）
@@ -56,7 +56,7 @@ fn cli(args: &[&str]) -> Result<String, String> {
     let write = |p: &Path, b: &[u8]| fs::write(p, b).map_err(|e| format!("写入 {} 失败：{e}", p.display()));
     match *args {
         ["status"] => {
-            let mut last = format!("没有找到 {}", mouse::NAME);
+            let mut last = mouse::NOT_FOUND.to_owned();
             for mut h in hid::discover() {
                 let mut m = mouse::Mouse(&mut h);
                 match m.info() {

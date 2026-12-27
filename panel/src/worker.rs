@@ -8,7 +8,7 @@ pub enum Job {
     Refresh,
     /// 换成模拟鼠标（Some(是否已打补丁)），或换回真鼠标
     Demo(Option<bool>),
-    Apply { wired: bool, now: Box<Settings>, want: Box<Settings> },
+    Apply { to: Option<(&'static Product, bool)>, now: Box<Settings>, want: Box<Settings> },
     ReapplyLod(Lod),
     DownloadUpdater,
     UseUpdater(PathBuf),
@@ -111,7 +111,7 @@ impl Worker {
 
     /// 重新选择连接（有线优先）并读取全部状态。
     fn refresh(&mut self) {
-        let mut why = Error::Invalid(format!("没有找到 {NAME}"));
+        let mut why = Error::Invalid(NOT_FOUND.into());
         if !matches!(self.port, Some(Port::Sim(_))) {
             self.port = None;
             for mut h in hid::discover() {
@@ -179,12 +179,12 @@ impl Worker {
                 self.port = simulated(demo);
                 Ok(String::new())
             }
-            Job::Apply { wired, now, want } => {
+            Job::Apply { to, now, want } => {
                 self.send(Msg::Busy("正在写入…"));
-                // 改动是按另一种连接的设置做的话，回报率会写错地方
+                // 改动可能是照着另一款鼠标，或者另一种连接的设置做的
                 self.mouse().and_then(|mut m| {
-                    if m.0.wired() != wired {
-                        return Err("连接方式变了，请重新应用".into());
+                    if to != Some((m.0.product(), m.0.wired())) {
+                        return Err("连接变了，请重新应用".into());
                     }
                     match m.apply(&now, &want) {
                         Ok(done) if done.is_empty() => Ok("没有更改".into()),
@@ -267,6 +267,7 @@ fn upgrades_logged() -> usize {
 /// 生成刷机包并运行它，直到它退出。返回刷机前的固件版本，以及当时的 `upgrades_logged`。
 fn flash(pkg: patch::Package) -> std::result::Result<([u8; 3], usize), String> {
     let mut found = hid::discover();
+    found.retain(|h| h.product().patch);
     if !found.iter().any(|h| h.wired()) {
         return Err("请用数据线连接鼠标".into());
     }
@@ -312,7 +313,7 @@ fn flash(pkg: patch::Package) -> std::result::Result<([u8; 3], usize), String> {
 fn verify_flash(pkg: patch::Package, before: [u8; 3], logged: usize) -> std::result::Result<String, String> {
     for _ in 0..45 {
         sleep(Duration::from_secs(2));
-        let info = hid::discover().iter_mut().filter(|h| h.wired()).find_map(|h| Mouse(h).info().ok());
+        let info = hid::discover().iter_mut().filter(|h| h.product().patch && h.wired()).find_map(|h| Mouse(h).info().ok());
         if let Some(i) = info {
             return flash_result(pkg, before, i.version, upgrades_logged() > logged);
         }

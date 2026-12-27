@@ -21,8 +21,8 @@ struct App {
     message: Result<String, String>,
     /// DPI 的 X、Y 分开设置
     split: bool,
-    /// 上次读到设置时是不是有线
-    wired: Option<bool>,
+    /// 上次读到设置的是哪款鼠标，是不是有线
+    link: Option<(&'static Product, bool)>,
     demo: Option<bool>,
     /// 关掉自定义传感器设置之前调好的值，再打开时放回来
     parked: Option<Slot>,
@@ -128,7 +128,7 @@ fn choose(app: &Shared, what: Act) {
 impl App {
     fn attach(ui: &Main, jobs: Sender<Job>, events: Receiver<Msg>, demo: Option<bool>) -> Shared {
         let s = ui.global::<S>();
-        s.set_model(NAME.into());
+        s.set_rates(list());
         s.on_shrink(|im, w, h| art::shrink(&im, w as u32, h as u32).unwrap_or(im));
         s.set_compare(list());
         s.set_edited(list());
@@ -151,7 +151,7 @@ impl App {
             busy: Some("正在读取…"),
             message: Ok(String::new()),
             split: false,
-            wired: None,
+            link: None,
             demo,
             parked: None,
             land: None,
@@ -194,8 +194,13 @@ impl App {
             Msg::Busy(text) => self.busy = Some(text),
             Msg::State(state) => {
                 if let Ok(s) = &state {
-                    // 有线和无线的回报率分开保存，没应用的改动不能带到另一种连接上
-                    if self.wired.replace(s.info.wired) != Some(s.info.wired) {
+                    let link = (s.info.product, s.info.wired);
+                    let old = self.link.replace(link);
+                    if old.is_some_and(|l| l.0 != link.0) {
+                        // 换了一款鼠标，没应用的改动不能带过去
+                        (self.base, self.draft, self.parked) = Default::default();
+                    } else if old != Some(link) {
+                        // 有线和无线的回报率分开保存，也不能带到另一种连接上
                         self.draft.rate = self.base.rate;
                     }
                     self.draft.follow(&self.base, &s.settings);
@@ -217,6 +222,10 @@ impl App {
                 s.set_art_for(edition.into());
             }
         }
+    }
+
+    fn product(&self) -> &'static Product {
+        self.link.map_or(&PRODUCTS[0], |l| l.0)
     }
 
     /// 草稿整个换过之后，重新认定跟着它走的界面状态
@@ -243,7 +252,7 @@ impl App {
         match what {
             Act::Refresh => self.start(Job::Refresh),
             Act::Apply if !self.can_apply() || confirm.is_some() => {}
-            Act::Apply => self.start(Job::Apply { wired: self.wired == Some(true), now: Box::new(self.base.clone()), want: Box::new(self.draft.clone()) }),
+            Act::Apply => self.start(Job::Apply { to: self.link, now: Box::new(self.base.clone()), want: Box::new(self.draft.clone()) }),
             Act::Discard => {
                 self.draft = self.base.clone();
                 self.settle();
@@ -303,7 +312,7 @@ impl App {
     /// 在真鼠标和模拟鼠标之间切换。两边的设置和没应用的更改都不能带过去。
     fn switch(&mut self, demo: Option<bool>) {
         (self.base, self.draft) = Default::default();
-        (self.wired, self.parked, self.land, self.split) = (None, None, None, false);
+        (self.link, self.parked, self.land, self.split) = (None, None, None, false);
         self.device = Err(String::new());
         self.message = Ok(String::new());
         self.demo = demo;
@@ -353,6 +362,7 @@ impl App {
             return; // 控件变灰后，还握着焦点的那个仍会收到按键
         }
         let before = self.draft.changes(&self.base);
+        let max_dpi = self.product().max_dpi.into();
         let (d, b) = (&mut self.draft, &self.base);
         let (n, on) = (v.round() as i32, v != 0.0);
         let fit = |lo: i32, hi: i32, was: Option<i32>| if was == Some(n) { n } else { n.clamp(lo, hi) };
@@ -361,7 +371,7 @@ impl App {
             Item::Stage | Item::DpiX | Item::DpiY | Item::Split => {
                 let Some(dpi) = &mut d.dpi else { return };
                 let was = b.dpi.as_ref().and_then(|d| d.stages.get(i));
-                let fit = |was: Option<u16>| fit(*DPI.start() as i32, *DPI.end() as i32, was.map(Into::into)) as u16;
+                let fit = |was: Option<u16>| fit(MIN_DPI.into(), max_dpi, was.map(Into::into)) as u16;
                 match (item, dpi.stages.get_mut(i)) {
                     (Item::Split, _) => {
                         self.split = on;
@@ -535,6 +545,16 @@ impl App {
         s.set_trouble(self.device.as_ref().err().map(|e| if e.is_empty() { "正在连接…" } else { e }).unwrap_or_default().into());
         s.set_loaded(*b != Settings::default());
         s.set_edition(info.and_then(|i| i.edition).map_or(-1, Into::into));
+        let product = self.product();
+        s.set_model(product.name.into());
+        s.set_patch(product.patch);
+        s.set_three_leds(product.leds);
+        s.set_max_dpi(product.max_dpi.into());
+        if !product.patch && s.get_page() < 2 {
+            s.set_page(2); // 传感器页和固件页要有补丁才有用
+        }
+        let max_rate = info.map_or(8000, |i| i.max_rate);
+        fill(s.get_rates(), RATES.iter().rev().filter(|r| r.0 <= max_rate).map(|r| r.0.to_string().into()));
         s.set_wired(info.is_some_and(|i| i.wired));
         s.set_charge(info.and_then(|i| i.battery).map_or(-1, Into::into));
         s.set_charging(info.is_some_and(|i| i.charging == Some(true)));
@@ -1129,7 +1149,7 @@ mod tests {
         assert_eq!(t.draft().low_battery, Some(25));
 
         t.click(BUTTON, "应用 4 项");
-        let Ok(Job::Apply { wired: false, now, want }) = t.sent.try_recv() else { panic!("没有发出应用") };
+        let Ok(Job::Apply { to: Some((_, false)), now, want }) = t.sent.try_recv() else { panic!("没有发出应用") };
         assert!(*now == t.app.borrow().base && *want == t.draft());
         t.receive(Msg::Done(Err("失败".into())));
         t.click(BUTTON, "放弃");

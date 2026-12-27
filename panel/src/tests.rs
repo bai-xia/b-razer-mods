@@ -71,6 +71,27 @@ fn apply_everything_and_read_back() {
     }
 }
 
+/// 上一代鼠标插线时只能用老的回报率命令
+#[test]
+fn viper_v3_pro() {
+    for wired in [true, false] {
+        let mut sim = Sim::new(wired, false);
+        (sim.product, sim.rate) = (&PRODUCTS[1], 8);
+        let mut m = Mouse(&mut sim);
+        let info = m.info().unwrap();
+        assert_eq!((info.product.name, info.max_rate, info.edition), ("Viper V3 Pro", if wired { 1000 } else { 8000 }, None));
+        let now = m.settings();
+        assert_eq!((now.leds, now.slot), (None, None));
+        let rate = |hz| Settings { rate: Some(hz), ..now.clone() };
+        assert_eq!(m.apply(&now, &rate(500)), Ok(vec!["回报率"]));
+        assert_eq!(m.settings(), rate(500));
+        assert_eq!(m.apply(&rate(500), &rate(8000)).is_err(), wired);
+        let mut fast = now.clone();
+        fast.dpi.as_mut().unwrap().stages[0].x = 35050; // V4 Pro 可以，它不行
+        assert!(m.apply(&now, &fast).is_err());
+    }
+}
+
 #[test]
 fn unknown_values_are_never_written() {
     let mut sim = Sim::new(true, false);
@@ -259,24 +280,28 @@ fn profile_round_trip() {
 
 /// 把协议层接到 tools/emu.py：应答来自打过补丁的真实固件镜像，而不是 sim.rs 里我们自己的理解。
 struct Emu {
+    product: &'static Product,
     wired: bool,
     child: std::process::Child,
     out: std::io::BufReader<std::process::ChildStdout>,
 }
 impl Emu {
     fn new(image: &std::path::Path, wired: bool) -> Self {
+        Self::start("emu.py", &PRODUCTS[0], image, if wired { "wired" } else { "wireless" })
+    }
+    fn start(script: &str, product: &'static Product, image: &std::path::Path, link: &str) -> Self {
         use std::process::*;
         let python = std::env::var("VV4_PYTHON").expect("设置 VV4_PYTHON 为装了 unicorn 的 python");
         let mut child = Command::new(python)
-            .args(["-I", concat!(env!("CARGO_MANIFEST_DIR"), "/../tools/emu.py")])
+            .args(["-I", &format!(concat!(env!("CARGO_MANIFEST_DIR"), "/../tools/{}"), script)])
             .arg(image)
-            .args(["--serve", if wired { "wired" } else { "wireless" }])
+            .args(["--serve", link])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
             .unwrap();
         let out = std::io::BufReader::new(child.stdout.take().unwrap());
-        Emu { wired, child, out }
+        Emu { product, wired: link == "wired", child, out }
     }
     fn line(&mut self, text: &str) -> String {
         use std::io::{BufRead, Write};
@@ -293,6 +318,9 @@ impl Drop for Emu {
     }
 }
 impl Link for Emu {
+    fn product(&self) -> &'static Product {
+        self.product
+    }
     fn wired(&self) -> bool {
         self.wired
     }
@@ -307,6 +335,35 @@ impl Link for Emu {
         let r: Report = r.try_into().unwrap();
         assert!(is_reply(req, &r), "应答不匹配 {:02x?} -> {:02x?}", &req[..16], &r[..16]);
         if r[1] == 2 { Ok(r[9..89].try_into().unwrap()) } else { Err(Error::Status(r[1])) }
+    }
+}
+
+#[test]
+#[ignore = "需要 V3_IMAGE（Viper V3 Pro v1.14.00 的鼠标固件）和 VV4_PYTHON"]
+fn viper_v3_pro_firmware() {
+    let image = std::env::var("V3_IMAGE").expect("设置 V3_IMAGE");
+    for link in ["wired", "dongle", "wireless"] {
+        let mut emu = Emu::start("emu_v3.py", &PRODUCTS[1], image.as_ref(), link);
+        let mut m = Mouse(&mut emu);
+        let info = m.info().unwrap();
+        let fast = link == "wireless";
+        assert_eq!((info.version, info.max_rate), ([1, 14, 0], if fast { 8000 } else { 1000 }), "{link}");
+        let now = m.settings();
+        assert_eq!((now.rate, now.sleep_s, now.slot), (Some(1000), Some(300), None));
+        assert_eq!(now.dpi.as_ref().unwrap().stages.iter().map(|s| s.x).collect::<Vec<_>>(), [400, 800, 1600, 3200, 6400]);
+        let mut want = changed(&now);
+        want.rate = Some(if fast { 4000 } else { 500 });
+        assert_eq!(m.apply(&now, &want).unwrap().len(), 9, "{link}");
+        assert_eq!(m.settings(), want, "{link}");
+        for (hz, _) in RATES.into_iter().filter(|r| r.0 <= info.max_rate) {
+            let now = m.settings();
+            m.apply(&now, &Settings { rate: Some(hz), ..now.clone() }).unwrap_or_else(|e| panic!("{link} {hz}: {e:?}"));
+        }
+        for lod in [Lod::Symmetric(0), Lod::Symmetric(2), Lod::Asymmetric { lift: 26, land: 25 }, Lod::Asymmetric { lift: 2, land: 1 }, Lod::Symmetric(1)] {
+            let now = m.settings();
+            m.apply(&now, &Settings { lod: Some(lod), ..now.clone() }).unwrap_or_else(|e| panic!("{link} {lod:?}: {e:?}"));
+        }
+        m.apply(&want, &now).unwrap(); // 能原样改回去
     }
 }
 

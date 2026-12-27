@@ -22,6 +22,10 @@ export struct KeyInfo {
 export global S {
     in-out property <int> page;         // 0 传感器 1 固件 2 性能 3 动态灵敏度 4 按键
     in property <string> model;
+    in property <bool> patch: true;     // 这款有固件补丁
+    in property <bool> three-leds: true;
+    in property <int> max-dpi: 50000;
+    in property <[string]> rates;
     in property <bool> demo;
     in property <string> trouble;       // 没连上的原因，空表示连着
     in property <bool> loaded;          // 读到过设置
@@ -250,9 +254,9 @@ component Rail inherits Rectangle {
             padding-top: 10px;
             spacing: 2px;
             accessible-role: tab-list;
-            Nav { page: 0; text: "传感器"; icon: @image-url("icon/sensor.svg"); }
-            Nav { page: 1; text: "固件"; icon: @image-url("icon/chip.svg"); }
-            Rectangle { height: 17px; Rectangle { height: 1px; background: T.line; } }
+            if S.patch: Nav { page: 0; text: "传感器"; icon: @image-url("icon/sensor.svg"); }
+            if S.patch: Nav { page: 1; text: "固件"; icon: @image-url("icon/chip.svg"); }
+            if S.patch: Rectangle { height: 17px; Rectangle { height: 1px; background: T.line; } }
             Nav { page: 2; text: "性能"; icon: @image-url("icon/perf.svg"); }
             Nav { page: 3; text: "动态灵敏度"; icon: @image-url("icon/curve.svg"); }
             Nav { page: 4; text: "按键"; icon: @image-url("icon/keys.svg"); }
@@ -361,7 +365,7 @@ component Performance inherits Scroll {
                             label: "第 \{i + 1} 档 DPI\{S.split ? "，X" : ""}";
                             value: s.x;
                             lo: 100;
-                            hi: 50000;
+                            hi: S.max-dpi;
                             step: 50;
                             font-size: S.split ? 16px : 18px;
                             font-weight: 700;
@@ -376,7 +380,7 @@ component Performance inherits Scroll {
                             label: "第 \{i + 1} 档 DPI，Y";
                             value: s.y;
                             lo: 100;
-                            hi: 50000;
+                            hi: S.max-dpi;
                             step: 50;
                             font-size: 16px;
                             font-weight: 700;
@@ -405,7 +409,7 @@ component Performance inherits Scroll {
                             label: "当前档位的 DPI\{S.split ? (axis == 0 ? "，X" : "，Y") : ""}";
                             log: true;
                             lo: 100;
-                            hi: 50000;
+                            hi: S.max-dpi;
                             step: 50;
                             value: axis == 0 ? S.stages[S.stage].x : S.stages[S.stage].y;
                             enabled: S.ready;
@@ -415,7 +419,7 @@ component Performance inherits Scroll {
                     Rectangle {
                         height: 16px;
                         for v in [100, 400, 1600, 6400, 25600]: Text {
-                            x: max(0px, (S.split ? 20px : 0px) + 8px + (parent.width - 16px - (S.split ? 20px : 0px)) * ln(v / 100) / ln(500) - self.width / 2);
+                            x: max(0px, (S.split ? 20px : 0px) + 8px + (parent.width - 16px - (S.split ? 20px : 0px)) * ln(v / 100) / ln(S.max-dpi / 100) - self.width / 2);
                             text: v;
                             font-size: 12px;
                             font-family: T.digits;
@@ -436,7 +440,7 @@ component Performance inherits Scroll {
                 revert => { S.revert(Item.rate); }
                 if S.rate >= 0: Segments {
                     label: "回报率";
-                    items: ["125", "250", "500", "1000", "2000", "4000", "8000"];
+                    items: S.rates;
                     digits: true;
                     current: S.rate;
                     enabled: S.ready;
@@ -506,8 +510,8 @@ component Performance inherits Scroll {
                 revert => { S.revert(Item.battery); }
                 if S.has-battery: Dial { label: "低电量阈值"; lo: 0; hi: 100; low: 5; unit: "%"; value: S.battery; changed(v) => { S.set(Item.battery, 0, v); } }
             }
-            Rule { }
-            Group {
+            if S.three-leds: Rule { }
+            if S.three-leds: Group {
                 title: "接收器指示灯";
                 was: S.leds-was;
                 note: S.has-leds ? "" : S.wired ? "需要无线连接" : "未读到";

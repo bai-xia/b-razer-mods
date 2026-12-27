@@ -25,7 +25,7 @@ fn os_error() -> Error {
     Error::Io(std::io::Error::last_os_error().to_string())
 }
 
-/// 在线的 HID 接口路径里属于本鼠标或其接收器的，有线排前面。只看路径不打开设备，可以频繁调用。
+/// 在线的 HID 接口路径里属于受支持的鼠标或其接收器的，有线排前面。只看路径不打开设备，可以频繁调用。
 fn candidates() -> Vec<Hid> {
     let mut found = vec![];
     unsafe {
@@ -53,7 +53,7 @@ fn candidates() -> Vec<Hid> {
             let start = &raw const (*detail).DevicePath as *const u16;
             let path: Vec<u16> = (0..).map(|n| *start.add(n)).take_while(|&c| c != 0).chain([0]).collect();
             let text = String::from_utf16_lossy(&path).to_ascii_lowercase();
-            for pid in [PID_WIRED, PID_RECEIVER] {
+            for pid in PRODUCTS.iter().flat_map(|p| [p.wired, p.receiver]) {
                 if text.contains(&format!("vid_{VID:04x}&pid_{pid:04x}")) {
                     found.push(Hid { pid, path: path.clone() });
                 }
@@ -61,7 +61,7 @@ fn candidates() -> Vec<Hid> {
         }
         SetupDiDestroyDeviceInfoList(set);
     }
-    found.sort_by_key(|h| h.pid);
+    found.sort_by_key(|h| (!h.wired(), h.pid));
     found
 }
 
@@ -117,7 +117,7 @@ fn is_link_event(r: &[u8]) -> bool {
 /// 刚开始听时也调用一次，补上之前没听到的；听不了时每两秒调用一次。不会返回，要放在单独的线程里。
 pub fn listen(heard: impl Fn()) -> ! {
     loop {
-        let events = candidates().iter().filter(|h| h.pid == PID_RECEIVER).find_map(Hid::open_events);
+        let events = candidates().iter().filter(|h| !h.wired()).find_map(Hid::open_events);
         heard();
         if let Some((h, mut r)) = events {
             // 一直等到下一条通知；拔掉接收器时会读失败
@@ -132,8 +132,11 @@ pub fn listen(heard: impl Fn()) -> ! {
 }
 
 impl Link for Hid {
+    fn product(&self) -> &'static Product {
+        PRODUCTS.iter().find(|p| [p.wired, p.receiver].contains(&self.pid)).unwrap() // 枚举时只收了表里的
+    }
     fn wired(&self) -> bool {
-        self.pid == PID_WIRED
+        self.pid == self.product().wired
     }
     fn exchange(&mut self, req: &Report) -> Result<Args> {
         let h = self.open(0)?;

@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use vv4_firmware::{Device, Request, Sensor, Slot, apply, dispatch, handle, sync};
 
 pub struct Sim {
+    pub product: &'static Product,
     pub wired: bool,
     /// None = 原厂固件
     pub hook: Option<Slot>,
@@ -37,6 +38,7 @@ impl Sim {
         }
         let click = |id| if id == 0x60 { DPI_CYCLE } else { [1, 1, id, 0, 0, 0, 0] };
         Sim {
+            product: &PRODUCTS[0],
             wired,
             hook: hooked.then_some(Slot::EMPTY),
             // Mode A 结束时的寄存器
@@ -76,6 +78,10 @@ impl Sim {
         apply(self, slot);
     }
 
+    fn old_rate(&self) -> bool {
+        self.wired && self.product != &PRODUCTS[0]
+    }
+
     fn run(&mut self, q: &Report) -> std::result::Result<Args, u8> {
         let (class, cmd) = (q[7], q[8]);
         let mut a: Args = q[9..89].try_into().unwrap();
@@ -96,6 +102,10 @@ impl Sim {
             (0x00, 0x86) => a[..3].fill(0), // 黑色款
             (0x00, 0x87) => a[..3].copy_from_slice(if self.hook.is_some() { &vv4_firmware::VERSION } else { &[1, 4, 1] }),
             (0x00, 0x93) => a[..4].copy_from_slice(&[1, 4, 1, 0]),
+            (0x00, 0xC0 | 0x40) if self.old_rate() => return Err(5),
+            (0x00, 0x85 | 0x05) if !self.old_rate() => return Err(5),
+            (0x00, 0x85) => a[0] = self.rate / 8,
+            (0x00, 0x05) => self.rate = a[0] * 8,
             (0x00, 0xC0) => a[1] = self.rate,
             (0x00, 0x40) => self.rate = a[1],
             (0x02, 0x84) => {
@@ -161,6 +171,9 @@ impl Sim {
 }
 
 impl Link for Sim {
+    fn product(&self) -> &'static Product {
+        self.product
+    }
     fn wired(&self) -> bool {
         self.wired
     }

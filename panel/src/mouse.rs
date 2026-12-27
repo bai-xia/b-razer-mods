@@ -1,14 +1,29 @@
-//! Viper V4 Pro 的 HID 协议：报文编解码、读写各项设置、按差异应用。
-//! 命令格式以原厂 v1.04.01 镜像的反汇编为准。
+//! 雷蛇鼠标的 HID 协议：报文编解码、读写各项设置、按差异应用。
+//! 命令格式以各款原厂固件的反汇编为准，并在模拟器里跑过。
 use serde::{Deserialize, Serialize};
 use std::{fmt, thread::sleep, time::Duration};
 use vv4_firmware::{ACK, Slot, flag, op};
 
-/// 目前支持的鼠标
-pub const NAME: &str = "Viper V4 Pro";
+/// 一款鼠标。设置命令的格式都一样，不一样的只有这些。
+#[derive(Debug, PartialEq)]
+pub struct Product {
+    pub name: &'static str,
+    pub wired: u16,
+    pub receiver: u16,
+    pub max_dpi: u16,
+    /// 有固件补丁
+    pub patch: bool,
+    /// 画了它的图
+    pub picture: bool,
+    /// 接收器上有三个能分别设置的灯
+    pub leds: bool,
+}
+pub static PRODUCTS: [Product; 2] = [
+    Product { name: "Viper V4 Pro", wired: 0x00E5, receiver: 0x00E6, max_dpi: 50000, patch: true, picture: true, leds: true },
+    Product { name: "Viper V3 Pro", wired: 0x00C0, receiver: 0x00C1, max_dpi: 35000, patch: false, picture: false, leds: false },
+];
 pub const VID: u16 = 0x1532;
-pub const PID_WIRED: u16 = 0x00E5;
-pub const PID_RECEIVER: u16 = 0x00E6;
+pub const NOT_FOUND: &str = "没有找到支持的鼠标";
 const TX_MOUSE: u8 = 0x1F;
 const TX_RECEIVER: u8 = 0xFF;
 
@@ -48,6 +63,7 @@ fn invalid<T>(msg: impl Into<String>) -> Result<T> {
 }
 
 pub trait Link: Send {
+    fn product(&self) -> &'static Product;
     fn wired(&self) -> bool;
     /// 发一条请求并取回应答参数区。
     fn exchange(&mut self, req: &Report) -> Result<Args>;
@@ -85,7 +101,7 @@ pub fn is_reply(q: &Report, r: &Report) -> bool {
 }
 
 pub const RATES: [(u32, u8); 7] = [(8000, 1), (4000, 2), (2000, 4), (1000, 8), (500, 16), (250, 32), (125, 64)];
-pub const DPI: std::ops::RangeInclusive<u16> = 100..=50000;
+pub const MIN_DPI: u16 = 100;
 pub const CURVE_POINTS: usize = 250;
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -132,8 +148,8 @@ pub fn keeps_power_off(r: &Record) -> bool {
 
 /// 能安全写入的记录。固件的执行器不检查参数，越界值会变成奇怪的按键位或 DPI 档位；
 /// HyperShift（0C）要求第二层也写好，本面板不支持。原本就在鼠标里的记录不受此限制。
-pub fn record_ok(r: &Record) -> bool {
-    let word = |i| u16::from_be_bytes([r[i], r[i + 1]]);
+pub fn record_ok(r: &Record, max_dpi: u16) -> bool {
+    let dpi = |i| (MIN_DPI..=max_dpi).contains(&u16::from_be_bytes([r[i], r[i + 1]]));
     match r[0] {
         0 => true,
         1 => matches!(r[2], 1..=5 | 9 | 0x0A),
@@ -141,10 +157,10 @@ pub fn record_ok(r: &Record) -> bool {
         6 => match r[2] {
             1 | 2 | 4 | 6 | 7 => true,
             3 => (1..=5).contains(&r[3]),
-            5 => DPI.contains(&word(3)) && DPI.contains(&word(5)),
+            5 => dpi(3) && dpi(5),
             _ => false,
         },
-        0x0A => word(2) <= 0x23C,
+        0x0A => u16::from_be_bytes([r[2], r[3]]) <= 0x23C,
         0x0B => (1..=5).contains(&r[2]),
         _ => false,
     }
@@ -257,11 +273,14 @@ mod slot_serde {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Info {
+    pub product: &'static Product,
     pub wired: bool,
+    /// 现在这种连接能用的最高回报率
+    pub max_rate: u32,
     pub version: [u8; 3],
-    /// 雷蛇的外观编号：0 黑 128 白 129 碳纤维 130 电竞绿 131 Faker 132 紫 133 宝可梦像素
+    /// 雷蛇的外观编号，没画图的型号不读：0 黑 128 白 129 碳纤维 130 电竞绿 131 Faker 132 紫 133 宝可梦像素
     pub edition: Option<u8>,
     pub receiver: Option<[u8; 3]>,
     pub battery: Option<u8>,
@@ -330,10 +349,13 @@ impl Mouse<'_> {
 
     pub fn info(&mut self) -> Result<Info> {
         let v = self.cmd(0x00, 0x87, &[0; 4])?;
+        let product = self.0.product();
         Ok(Info {
+            product,
             wired: self.0.wired(),
+            max_rate: if self.old_rate() { 1000 } else { 8000 },
             version: [v[0], v[1], v[2]],
-            edition: self.cmd(0x00, 0x86, &[0; 3]).ok().map(|a| a[1]),
+            edition: if product.picture { self.cmd(0x00, 0x86, &[0; 3]).ok().map(|a| a[1]) } else { None },
             receiver: self.receiver(0x00, 0x93, &[0; 8]).ok().map(|a| [a[0], a[1], a[2]]),
             battery: self.cmd(0x07, 0x80, &[0; 2]).ok().map(|a| percent(a[1])),
             charging: self.cmd(0x07, 0x84, &[0; 2]).ok().map(|a| a[1] != 0),
@@ -401,9 +423,14 @@ impl Mouse<'_> {
     fn rate_code(&mut self, selector: u8) -> Result<u8> {
         Ok(self.cmd(0x00, 0xC0, &[selector, 0])?[1])
     }
+    /// 上一代鼠标插线或配普通接收器时不认 00:C0，要用 00:85。它最高 1000 Hz，编号是新命令的 1/8。
+    fn old_rate(&mut self) -> bool {
+        self.rate_code(1) == Err(Error::Status(5))
+    }
     fn rate(&mut self) -> Result<u32> {
         let code = match self.rate_code(0) {
             Ok(c) if c != 0 => c,
+            Err(Error::Status(5)) => self.cmd(0x00, 0x85, &[0])?[0].saturating_mul(8),
             _ => self.rate_code(1)?,
         };
         RATES.iter().find(|r| r.1 == code).map(|r| r.0).ok_or(Error::Mismatch("回报率"))
@@ -412,6 +439,17 @@ impl Mouse<'_> {
         let Some(&(_, code)) = RATES.iter().find(|r| r.0 == *hz) else {
             return invalid(format!("不支持的回报率 {hz}"));
         };
+        if self.old_rate() {
+            if *hz > 1000 {
+                return invalid(format!("当前连接最高 1000 Hz，设不了 {hz}"));
+            }
+            let _ = self.cmd(0x00, 0x05, &[code / 8]);
+            let same = |_| {
+                sleep(Duration::from_millis(150));
+                self.rate() == Ok(*hz)
+            };
+            return if (0..6).any(same) { Ok(()) } else { Err(Error::Mismatch("回报率")) };
+        }
         // 必须先写 selector 1：先写 0 会让固件认为“当前值已相同”而跳过落盘。
         // 应答结果不看，以读回为准。
         let _ = self.cmd(0x00, 0x40, &[1, code]);
@@ -446,9 +484,10 @@ impl Mouse<'_> {
     }
     fn set_dpi(&mut self, d: &Dpi) -> Result<()> {
         // 固件不检查 DPI 范围，必须在这里拦住
+        let range = MIN_DPI..=self.0.product().max_dpi;
         if !(1..=5).contains(&d.stages.len())
             || d.active >= d.stages.len()
-            || d.stages.iter().any(|s| !DPI.contains(&s.x) || !DPI.contains(&s.y))
+            || d.stages.iter().any(|s| !range.contains(&s.x) || !range.contains(&s.y))
         {
             return invalid("DPI 设置超出范围");
         }
@@ -519,6 +558,9 @@ impl Mouse<'_> {
         check("低电量阈值", self.low_battery()?, p)
     }
     fn leds(&mut self) -> Result<[u8; 3]> {
+        if !self.0.product().leds {
+            return Err(Error::Status(5));
+        }
         let a = self.receiver(0x07, 0x95, &[0; 3])?;
         Ok([a[0], a[1], a[2]])
     }
@@ -627,7 +669,8 @@ impl Mouse<'_> {
             return invalid("滚轮不支持改键");
         }
         let mut changed: Vec<usize> = (0..EDITABLE_BUTTONS).filter(|&i| now[i] != want[i]).collect();
-        if !changed.iter().all(|&i| record_ok(&want[i])) {
+        let max_dpi = self.0.product().max_dpi;
+        if !changed.iter().all(|&i| record_ok(&want[i], max_dpi)) {
             return invalid("按键动作无效");
         }
         // 先写会变成左键的，保证任何时刻断开都还有左键可用
