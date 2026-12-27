@@ -41,9 +41,9 @@ export global S {
     in property <int> pending;
     in property <string> pending-text;
     in property <[bool]> edited;        // 每页有没有没应用的更改
-    in property <[string]> dialog;      // 确认框的标题和正文，空表示没有打开
-    out property <bool> ready: (busy == "" || brief) && dialog.length == 0;
-    out property <bool> idle: busy == "" && dialog.length == 0;     // 能开始做下一件事
+    in property <string> dialog;        // 确认框里的问题，空表示没有打开
+    out property <bool> ready: (busy == "" || brief) && dialog == "";
+    out property <bool> idle: busy == "" && dialog == "";     // 能开始做下一件事
 
     in property <string> rate-was;
     in property <int> rate: -1;
@@ -131,7 +131,7 @@ component Nav {
     accessible-label: text;
     accessible-item-selectable: true;
     accessible-item-selected: on;
-    accessible-action-default => { if (S.dialog.length == 0) { S.page = page; } }
+    accessible-action-default => { if (S.dialog == "") { S.page = page; } }
     Rectangle {
         border-radius: 7px;
         background: on || ta.has-hover ? T.hover : transparent;
@@ -149,7 +149,7 @@ component Nav {
             Rectangle { width: 6px; height: 6px; border-radius: 3px; background: T.accent; }
         }
     }
-    ta := Press { enabled: S.dialog.length == 0; radius: 7px; act => { S.page = page; } }
+    ta := Press { enabled: S.dialog == ""; radius: 7px; act => { S.page = page; } }
 }
 
 component Side {
@@ -472,7 +472,7 @@ component Performance inherits Scroll {
                 }
                 if S.lod == 3: HorizontalLayout {
                     spacing: 16px;
-                    Hint { text: "鼠标每次开机后，要点一次才生效"; vertical-alignment: center; horizontal-stretch: 1; }
+                    Hint { text: "每次开机后要点一次"; vertical-alignment: center; horizontal-stretch: 1; }
                     VerticalLayout { alignment: center; Button { text: "重新生效"; enabled: S.ready && S.lod-saved; clicked => { S.act(Act.reapply, 0); } } }
                 }
             }
@@ -826,7 +826,7 @@ component Dynamic inherits Scroll {
                 was: S.curve-was;
                 note: S.has-curve ? S.node-notes[root.watch] : "";
                 revert => { S.revert(Item.node); }
-                if !S.has-curve: Hint { text: "鼠标断电后读不出曲线，但曲线还在。新建并应用会覆盖它。"; }
+                if !S.has-curve: Hint { text: "断电后读不出曲线，新建会覆盖原来的"; }
                 if !S.has-curve: HorizontalLayout {
                     alignment: start;
                     Button { text: "新建曲线"; enabled: S.ready; clicked => { S.act(Act.new-curve, 0); } }
@@ -1050,7 +1050,7 @@ component Step inherits HorizontalLayout {
 
 component Firmware inherits Scroll {
     property <bool> second;
-    property <bool> asking: S.dialog.length > 0;
+    property <bool> asking: S.dialog != "";
     property <bool> plugged: S.trouble == "" && S.wired;
     property <bool> can: S.idle && S.updater && plugged && !S.demo;
     changed asking => {
@@ -1186,16 +1186,16 @@ export component Main inherits Window {
     changed height => { T.view = root.height; }
     init => { T.view = root.height; }
     // 让正在打字的数值框收尾
-    public function commit() { if (S.dialog.length == 0) { scope.focus(); } }
+    public function commit() { if (S.dialog == "") { scope.focus(); } }
     public function paint() { S.paint(T.rail, T.dim, T.line); }
     scope := FocusScope {
         key-pressed(e) => {
-            if (e.text == Key.Escape && S.dialog.length > 0) { S.act(Act.cancel, 0); return accept; }
+            if (e.text == Key.Escape && S.dialog != "") { S.act(Act.cancel, 0); return accept; }
             return reject;
         }
         // 点空白处让数值框失去焦点，把打了一半的数收尾
         TouchArea {
-            enabled: S.dialog.length == 0;
+            enabled: S.dialog == "";
             pointer-event(e) => { if (e.kind == PointerEventKind.down) { scope.focus(); } }
         }
         HorizontalLayout {
@@ -1224,7 +1224,7 @@ export component Main inherits Window {
                     padding-left: root.gutter;
                     padding-right: root.gutter;
                     padding-bottom: 14px;
-                    Notice { text: S.pending > 0 ? "\{S.trouble}，没应用的更改会保留" : S.trouble; }
+                    Notice { text: S.trouble; }
                 }
                 if bare: Connect { vertical-stretch: 1; }
                 if !bare && S.page == 0 && S.has-slot: Sensor { }
@@ -1242,7 +1242,7 @@ export component Main inherits Window {
                 Bar { }
             }
         }
-        if S.dialog.length > 0: Rectangle {
+        if S.dialog != "": Rectangle {
             background: #00000088;
             init => { no.focus(); }
             TouchArea { scroll-event(e) => { accept } }
@@ -1257,12 +1257,11 @@ export component Main inherits Window {
                 drop-shadow-offset-y: 10px;
                 drop-shadow-color: T.shade;
                 accessible-role: groupbox;
-                accessible-label: S.dialog[0];
+                accessible-label: S.dialog;
                 words := VerticalLayout {
                     padding: 24px;
                     spacing: 12px;
-                    Text { text: S.dialog[0]; font-size: 18px; font-weight: 700; color: T.text; wrap: word-wrap; }
-                    if S.dialog[1] != "": Text { text: S.dialog[1]; color: T.text; wrap: word-wrap; }
+                    Text { text: S.dialog; font-size: 18px; font-weight: 700; color: T.text; wrap: word-wrap; }
                     HorizontalLayout {
                         padding-top: 8px;
                         spacing: 10px;

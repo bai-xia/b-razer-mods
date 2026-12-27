@@ -191,6 +191,19 @@ fn clear_slot_rescues() {
 }
 
 #[test]
+fn flash_messages() {
+    use crate::{patch::Package::*, worker::flash_result};
+    let (stock, ours) = ([1, 4, 1], vv4_firmware::VERSION);
+    let ok = |v: &str| Ok(format!("刷入成功：v{v}"));
+    assert_eq!(flash_result(Custom, stock, ours, true), ok("6.94.20"));
+    assert_eq!(flash_result(Custom, stock, ours, false), ok("6.94.20")); // 版本变了就够了
+    assert_eq!(flash_result(Custom, ours, ours, true), ok("6.94.20"));
+    assert_eq!(flash_result(Rollback, ours, stock, true), ok("1.04.01"));
+    assert_eq!(flash_result(Custom, ours, ours, false), Err("没查到刷入记录，当前是 v6.94.20".into()));
+    assert_eq!(flash_result(Custom, stock, stock, false), Err("没有刷入，仍是 v1.04.01".into()));
+}
+
+#[test]
 fn simulated_restart_matches_expectation() {
     for (hz, code) in RATES {
         for (wired, fps, off) in (0..16).map(|i| (i & 1 != 0, [0, 2, 3, 4][i >> 2], i & 2 != 0)) {

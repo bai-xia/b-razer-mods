@@ -190,7 +190,7 @@ impl Worker {
                         Ok(done) if done.is_empty() => Ok("没有更改".into()),
                         Ok(_) => Ok("已写入".into()),
                         Err((done, e)) if done.is_empty() => Err(text(e)),
-                        Err((done, e)) => Err(format!("{e}（已写入：{}；其余未写）", done.join("、"))),
+                        Err((done, e)) => Err(format!("{e}（已写入：{}）", done.join("、"))),
                     }
                 })
             }
@@ -206,7 +206,7 @@ impl Worker {
                 self.send(Msg::Busy("等待更新器关闭…"));
                 match &self.port {
                     Some(Port::Sim(_)) => Err("演示模式不能刷机".into()),
-                    _ => flash(pkg).and_then(|before| verify_flash(pkg, before)),
+                    _ => flash(pkg).and_then(|(before, logged)| verify_flash(pkg, before, logged)),
                 }
             }
         };
@@ -257,8 +257,15 @@ fn download_updater() -> std::result::Result<(), String> {
     result
 }
 
-/// 生成刷机包并运行它，直到它退出。返回刷机前的固件版本。
-fn flash(pkg: patch::Package) -> std::result::Result<[u8; 3], String> {
+/// 更新器每刷成一次就在日志里记一行，日志只增不减。返回一共记了几次。
+fn upgrades_logged() -> usize {
+    let dir = PathBuf::from(std::env::var_os("APPDATA").unwrap_or_default()).join(r"Razer\CFU\Logs\ViperV4ProCFU");
+    let logs = fs::read_dir(dir).into_iter().flatten().flatten().filter_map(|f| fs::read(f.path()).ok());
+    logs.map(|log| String::from_utf8_lossy(&log).matches("Upgrade success.").count()).sum()
+}
+
+/// 生成刷机包并运行它，直到它退出。返回刷机前的固件版本，以及当时的 `upgrades_logged`。
+fn flash(pkg: patch::Package) -> std::result::Result<([u8; 3], usize), String> {
     let mut found = hid::discover();
     if !found.iter().any(|h| h.wired()) {
         return Err("请用数据线连接鼠标".into());
@@ -296,27 +303,33 @@ fn flash(pkg: patch::Package) -> std::result::Result<[u8; 3], String> {
     let _ = fs::remove_dir_all(&trash);
     missing(fs::remove_file(temp(".exe")))?;
     missing(fs::remove_file(temp(".zip")))?;
-    run_elevated(&exe).map(|_| before)
+    let logged = upgrades_logged();
+    run_elevated(&exe).map(|_| (before, logged))
 }
 
 /// 等鼠标重启并重新枚举，再核对它上报的固件版本。
 /// 更新器自己最多等约 80 秒；这里等得更久，免得在鼠标还在写固件时就叫用户拔线。
-fn verify_flash(pkg: patch::Package, before: [u8; 3]) -> std::result::Result<String, String> {
+fn verify_flash(pkg: patch::Package, before: [u8; 3], logged: usize) -> std::result::Result<String, String> {
     for _ in 0..45 {
         sleep(Duration::from_secs(2));
         let info = hid::discover().iter_mut().filter(|h| h.wired()).find_map(|h| Mouse(h).info().ok());
         if let Some(i) = info {
-            let now = patch::version_string(i.version);
-            return if i.version == before && before == pkg.device_version() {
-                Ok(format!("刷入前后都是 v{now}，以更新器的提示为准"))
-            } else if i.version == pkg.device_version() {
-                Ok(format!("刷入成功：v{now}"))
-            } else {
-                Err(format!("没有刷入，仍是 v{now}"))
-            };
+            return flash_result(pkg, before, i.version, upgrades_logged() > logged);
         }
     }
     Err("鼠标未连接".into())
+}
+
+/// 重刷同一个版本时，刷入前后的版本号一样，只能看更新器的日志。
+pub fn flash_result(pkg: patch::Package, before: [u8; 3], now: [u8; 3], logged: bool) -> std::result::Result<String, String> {
+    let v = patch::version_string(now);
+    if now != pkg.device_version() {
+        Err(format!("没有刷入，仍是 v{v}"))
+    } else if logged || now != before {
+        Ok(format!("刷入成功：v{v}"))
+    } else {
+        Err(format!("没查到刷入记录，当前是 v{v}")) // 多半是没刷就关了更新器
+    }
 }
 
 fn run_elevated(exe: &std::path::Path) -> std::result::Result<(), String> {

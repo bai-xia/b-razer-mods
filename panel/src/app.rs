@@ -132,7 +132,6 @@ impl App {
         s.on_shrink(|im, w, h| art::shrink(&im, w as u32, h as u32).unwrap_or(im));
         s.set_compare(list());
         s.set_edited(list());
-        s.set_dialog(list());
         s.set_stages(list());
         s.set_leds(list());
         s.set_nodes(list());
@@ -342,7 +341,7 @@ impl App {
             Ok(file) => {
                 self.draft.import(&file);
                 self.settle();
-                Ok("已导入，点“应用”写入鼠标".into())
+                Ok("已导入".into())
             }
             Err(e) => Err(format!("导入失败：{e}")),
         };
@@ -561,7 +560,11 @@ impl App {
         let named: Vec<_> = named.collect();
         s.set_pending(named.len() as i32);
         s.set_pending_text(named.join("、").into());
-        fill(s.get_dialog(), self.confirm.iter().flat_map(|p| CONFIRM[(*p == Package::Custom) as usize]).map(Into::into));
+        let ask = |p| match p {
+            Package::Rollback => "刷入原厂固件 v1.04.01？",
+            Package::Custom => "刷入固件补丁 v6.94.20？",
+        };
+        s.set_dialog(self.confirm.map_or("", ask).into());
         s.set_updater(self.updater);
 
         s.set_rate_was(was(&d.rate, &b.rate, |old, _| format!("{old} Hz")));
@@ -689,17 +692,16 @@ impl App {
         s.set_hz_title(title.into());
         s.set_hz_note(note.into());
 
-        let mut notice = String::new();
+        let mut notice = "";
         if let Ok(d) = &self.device
             && let (Some(regs), Some(rate), Some(saved)) = (d.sensor, d.settings.rate, d.settings.slot)
         {
             let want = expected_mode(rate, d.info.wired, saved);
             let got = classify(regs);
             if regs[3] == LOW_POWER && saved.active() {
-                notice = "低电量模式中，扫描率和帧同步不生效。把回报率调到 1000 以上，或调低低电量阈值可退出".into();
+                notice = "低电量模式中，扫描率和帧同步不生效";
             } else if got != Some(want) {
-                let key = if d.settings.buttons.as_ref().is_none_or(|b| keeps_power_off(&b[5])) { "" } else { "先把底部 DPI 键改回“DPI 循环”，再" };
-                notice = format!("重启鼠标后生效：{key}拔线，长按底部 DPI 键关机，5 秒后开机");
+                notice = "重启鼠标后生效";
             }
         }
         s.set_sensor_notice(notice.into());
@@ -711,8 +713,7 @@ impl App {
         let expect = |s: &Settings| Some(expected_mode(s.rate?, state.info.wired, s.slot.unwrap_or(Slot::EMPTY)));
         let want = expect(&self.draft)?;
         Some(match state.sensor.map(|r| (classify(r), r[3] == LOW_POWER)) {
-            None => (want.0, "扫描率", "按设置推算".into()),
-            Some((None, _)) => (want.0, "扫描率", "按设置推算，传感器状态无法识别".into()),
+            None | Some((None, _)) => (want.0, "扫描率", "按设置推算".into()),
             Some((Some(got), _)) if got == want => (got.0, "当前扫描率", String::new()),
             // 回报率改到 1000 Hz 以上才会离开低电量模式
             Some((Some(got), true)) if self.draft.rate <= Some(1000) => (got.0, "当前扫描率（低电量模式）", format!("平时应为 {}", mode_diff(want, got))),
@@ -776,13 +777,6 @@ const MODES: [&str; 4] = ["经典", "自然", "跳跃", "自定义曲线"];
 const SCAN: [(u8, bool, &str); 4] = [(0, false, "跟随回报率"), (2, false, "至少 4000"), (3, false, "固定 8000"), (4, true, "固定 16000")];
 /// 只有原厂低电量模式（Mode E）会把 b6:57 设成这个值
 const LOW_POWER: u8 = 0x0D;
-const CONFIRM: [[&str; 2]; 2] = [
-    [
-        "刷入原厂固件 v1.04.01？",
-        "更新器最后仍会提示需要更新，这是正常的",
-    ],
-    ["刷入固件补丁 v6.94.20？", ""],
-];
 
 /// 设置项在第几页，名字见 Settings::changes
 fn page_of(name: &str) -> usize {
