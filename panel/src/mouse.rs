@@ -651,7 +651,7 @@ impl Mouse<'_> {
         let a = self.cmd(0x0B, 0x86, args)?;
         if a[0] == ACK { Ok(a) } else { Err(Error::Status(5)) }
     }
-    fn slot(&mut self) -> Result<Slot> {
+    pub fn slot(&mut self) -> Result<Slot> {
         let a = self.hook(&[op::LOAD, 0, 0, 0, 0, 0, 0])?;
         let [magic, flags, deadzone, land_a, land_b, fps] = a[1..7].try_into().unwrap();
         let s = Slot { magic, flags, deadzone, land_a, land_b, fps, reserved: [0; 2] };

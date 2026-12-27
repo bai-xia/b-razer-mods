@@ -8,10 +8,10 @@ pub mod stock {
     include!("stock.rs");
 }
 
-/// 刷入后设备上报的版本。跳过 1.13/1.14 号段：已有别的固件补丁在用，避免互相混淆。
+/// 刷入后设备上报的版本，数字随便取，但要大于官方版本，第一段只能是一位数（更新器里只留了 7 个字符）。
 /// 官方更新器按字符串比较，只刷比设备更高的版本，因此回滚包要再高一点。
-pub const VERSION: [u8; 3] = [1, 50, 0];
-pub const ROLLBACK_VERSION: [u8; 3] = [1, 50, 99];
+pub const VERSION: [u8; 3] = [6, 94, 20];
+pub const ROLLBACK_VERSION: [u8; 3] = [6, 94, 99];
 
 pub const PAYLOAD_MAGIC: [u8; 4] = *b"VV4R";
 /// 报文参数区长度（90 字节报文去掉头 8 字节、校验和与保留字节）。

@@ -1093,14 +1093,13 @@ component Firmware inherits Scroll {
                 Step {
                     number: 3;
                     name: "刷入固件";
-                    hint: "更新器里选“有线”。进度过 90% 后，至少 60 秒内不要拔线。";
+                    hint: "更新器里选右边的“鼠标”。进度过 90% 后，至少 60 秒内不要拔线。";
                     Line {
                         title: "原厂固件 v1.04.01";
-                        hint: "第一次刷机先刷它，确认流程正常";
                         stock := Button { width: 104px; text: "刷入原厂…"; enabled: can; clicked => { second = false; S.act(Act.flash-stock, 0); } }
                     }
                     Line {
-                        title: "固件补丁 v1.50.00";
+                        title: "固件补丁 v6.94.20";
                         custom := Button { width: 104px; kind: S.custom ? Kind.normal : Kind.primary; text: "刷入补丁…"; enabled: can; clicked => { second = true; S.act(Act.flash-custom, 0); } }
                     }
                 }
@@ -1198,7 +1197,7 @@ export component Main inherits Window {
     min-width: 1040px;
     min-height: 620px;
     background: T.page;
-    default-font-family: "Microsoft YaHei UI";
+    default-font-family: "Noto Sans SC";
     default-font-size: 14px;
     forward-focus: scope;
     property <bool> bare: !S.loaded && S.page != 1;     // 还没读到过设置
@@ -1284,7 +1283,7 @@ export component Main inherits Window {
                     padding: 24px;
                     spacing: 12px;
                     Text { text: S.dialog[0]; font-size: 18px; font-weight: 700; color: T.text; wrap: word-wrap; }
-                    Text { text: S.dialog[1]; color: T.text; wrap: word-wrap; }
+                    if S.dialog[1] != "": Text { text: S.dialog[1]; color: T.text; wrap: word-wrap; }
                     HorizontalLayout {
                         padding-top: 8px;
                         spacing: 10px;

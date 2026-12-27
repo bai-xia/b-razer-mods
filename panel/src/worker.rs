@@ -289,9 +289,12 @@ fn flash(pkg: patch::Package) -> std::result::Result<[u8; 3], String> {
     if found.iter().any(|h| !h.wired()) {
         return Err("请先拔掉接收器".into());
     }
-    let before = found.iter_mut().find_map(|h| Mouse(h).info().ok()).ok_or("读不到鼠标固件版本，没有刷入")?.version;
+    let (before, patched) = found
+        .iter_mut()
+        .find_map(|h| Some((Mouse(h).info().ok()?.version, Mouse(h).slot().is_ok())))
+        .ok_or("读不到鼠标固件版本，没有刷入")?;
     // 刷机包的版本号被抬高了，更新器自己不会再拦住“用旧固件覆盖更新的官方固件”
-    if before > [1, 4, 1] && before != vv4_firmware::VERSION {
+    if before > [1, 4, 1] && !patched {
         let v = patch::version_string(before);
         return Err(format!("只支持 v1.04.01，鼠标现在是 v{v}，没有刷入"));
     }

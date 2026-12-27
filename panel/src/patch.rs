@@ -237,7 +237,7 @@ pub enum Package {
 impl Package {
     pub fn file_name(self) -> &'static str {
         match self {
-            Package::Custom => "vv4_custom_v1.50.00.exe",
+            Package::Custom => "vv4_custom_v6.94.20.exe",
             Package::Rollback => "vv4_rollback_to_stock_v1.04.01.exe",
         }
     }
@@ -274,6 +274,7 @@ mod tests {
     fn file_name_carries_version() {
         assert!(Package::Custom.file_name().contains(&version_string(VERSION)));
         assert!(version_string(ROLLBACK_VERSION) > version_string(VERSION));
+        assert!([VERSION, ROLLBACK_VERSION].iter().all(|&v| version_string(v).len() == 7));
     }
 
     /// 需要官方更新器（版权原因不入库）：VV4_UPDATER=路径 cargo test -- --ignored
