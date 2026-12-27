@@ -273,17 +273,18 @@ pub const SYNC_REGS: [(u8, u8); 5] = [(24, 0x40), (24, 0x41), (24, 0x46), (6, 0x
 
 /// 识别传感器当前模式：(帧率, 是否锁相)
 pub fn classify(regs: [u8; 5]) -> Option<(u32, bool)> {
-    let (hz, lock, period) = match (regs[1], regs[3]) {
-        (0x10, 0x64) => (16000, 0x80, 0x64),
-        (0x11, 0x64) => (8000, 0x80, 0x64),
-        (0x12, 0x32) => (4000, 0, 0x32),
-        (0x13, 0x19) => (2000, 0, 0x19),
-        (0x14, p @ (0x19 | 0x0D)) => (1000, 0, p),
+    let (hz, lock) = match (regs[1], regs[3]) {
+        (0x10, 0x64) => (16000, 0x80),
+        (0x11, 0x64) => (8000, 0x80),
+        (0x12, 0x32) => (4000, 0),
+        (0x13, 0x19) => (2000, 0),
+        (0x14, 0x19 | 0x0D) => (1000, 0),
         _ => return None,
     };
-    match regs {
-        [0x41, _, l, p, 2] if (l, p) == (lock, period) => Some((hz, true)),
-        [0x00, _, 0, p, 1] if p != 0x0D => Some((hz, false)),
+    match regs[0] {
+        _ if (regs[2], regs[4]) != (lock, 2) => None,
+        0x41 => Some((hz, true)),
+        0x00 if regs[3] != 0x0D => Some((hz, false)), // 低电量模式的帧同步关不掉
         _ => None,
     }
 }

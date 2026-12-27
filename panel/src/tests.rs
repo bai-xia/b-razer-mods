@@ -207,13 +207,13 @@ fn simulated_restart_matches_expectation() {
 #[test]
 fn sensor_mode_table() {
     for (regs, want) in [
-        ([0x41, 0x10, 0x80, 0x64, 2], Some((16000, true))), ([0x00, 0x10, 0, 0x64, 1], Some((16000, false))),
-        ([0x41, 0x11, 0x80, 0x64, 2], Some((8000, true))), ([0x00, 0x11, 0, 0x64, 1], Some((8000, false))),
-        ([0x41, 0x12, 0, 0x32, 2], Some((4000, true))), ([0x00, 0x12, 0, 0x32, 1], Some((4000, false))),
-        ([0x41, 0x13, 0, 0x19, 2], Some((2000, true))), ([0x00, 0x13, 0, 0x19, 1], Some((2000, false))),
-        ([0x41, 0x14, 0, 0x19, 2], Some((1000, true))), ([0x00, 0x14, 0, 0x19, 1], Some((1000, false))),
+        ([0x41, 0x10, 0x80, 0x64, 2], Some((16000, true))), ([0x00, 0x10, 0x80, 0x64, 2], Some((16000, false))),
+        ([0x41, 0x11, 0x80, 0x64, 2], Some((8000, true))), ([0x00, 0x11, 0x80, 0x64, 2], Some((8000, false))),
+        ([0x41, 0x12, 0, 0x32, 2], Some((4000, true))), ([0x00, 0x12, 0, 0x32, 2], Some((4000, false))),
+        ([0x41, 0x13, 0, 0x19, 2], Some((2000, true))), ([0x00, 0x13, 0, 0x19, 2], Some((2000, false))),
+        ([0x41, 0x14, 0, 0x19, 2], Some((1000, true))), ([0x00, 0x14, 0, 0x19, 2], Some((1000, false))),
         ([0x41, 0x14, 0, 0x0D, 2], Some((1000, true))),
-        ([0x41, 0x11, 0, 0x64, 2], None), ([0x00, 0x11, 0x80, 0x64, 1], None), ([0x41, 0x11, 0x80, 0x32, 2], None), ([0; 5], None),
+        ([0x41, 0x11, 0, 0x64, 2], None), ([0x00, 0x11, 0, 0x64, 2], None), ([0x00, 0x14, 0, 0x0D, 2], None), ([0x41, 0x11, 0x80, 0x32, 2], None), ([0; 5], None),
     ] {
         assert_eq!(classify(regs), want, "{regs:02x?}");
     }
@@ -343,6 +343,23 @@ fn end_to_end(name: &str, wired: bool, patched: bool) {
     for (hz, _) in RATES {
         let now = m.settings();
         m.apply(&now, &Settings { rate: Some(hz), ..now.clone() }).unwrap_or_else(|e| panic!("{hz}: {e:?}"));
+    }
+    // 扫描率和关帧同步保存后马上生效，开回帧同步要等重启
+    let (off, fast) = (flag::SYNC_OFF, flag::SCAN_16K);
+    for (rate, flags, fps, now) in [
+        (1000, off, 0, true), (1000, off, 2, true), (4000, off | fast, 4, true), (4000, fast, 4, false),
+        (4000, 0, 3, true), (2000, 0, 0, true), (8000, fast, 4, true), (8000, off, 3, true), (8000, 0, 0, false),
+    ] {
+        if !patched {
+            break;
+        }
+        let (old, slot) = (m.settings(), Slot { flags, fps, ..Slot::STOCK });
+        m.apply(&old, &Settings { rate: Some(rate), slot: Some(slot), ..old.clone() }).unwrap();
+        let want = expected_mode(rate, wired, slot);
+        assert_eq!(classify(m.sensor_mode().unwrap()) == Some(want), now, "{rate} {slot:?}");
+        assert_eq!(emu.line("reboot"), "ok");
+        m = Mouse(&mut emu);
+        assert_eq!(classify(m.sensor_mode().unwrap()), Some(want), "{rate} {slot:?}");
     }
     for lod in [Lod::Symmetric(0), Lod::Symmetric(2), Lod::Asymmetric { lift: 26, land: 25 }, Lod::Asymmetric { lift: 2, land: 1 }, Lod::Symmetric(1)] {
         let now = m.settings();

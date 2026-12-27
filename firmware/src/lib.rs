@@ -9,9 +9,9 @@ pub mod stock {
 }
 
 /// 刷入后设备上报的版本，数字随便取，但要大于官方版本，第一段只能是一位数（更新器里只留了 7 个字符）。
-/// 官方更新器按字符串比较，只刷比设备更高的版本，因此回滚包要再高一点。
 pub const VERSION: [u8; 3] = [6, 94, 20];
-pub const ROLLBACK_VERSION: [u8; 3] = [6, 94, 99];
+/// 写在刷机包上的版本。官方更新器按字符串比较，只刷比设备更高的版本；比 `VERSION` 高，才能重刷和刷回原厂。
+pub const PACKAGE_VERSION: [u8; 3] = [6, 94, 99];
 
 pub const PAYLOAD_MAGIC: [u8; 4] = *b"VV4R";
 /// 报文参数区长度（90 字节报文去掉头 8 字节、校验和与保留字节）。
@@ -102,6 +102,8 @@ pub trait Device {
     fn load(&self) -> Slot;
     /// 写入槽并立即落盘；返回 false 表示 Flash 没写成。
     fn store(&mut self, slot: Slot) -> bool;
+    /// 让原厂主循环重新进入一次模式，扫描率和帧同步随之按槽里的设置重来。
+    fn reenter(&mut self);
 }
 
 const BANK: u8 = 0x7F;
@@ -118,7 +120,7 @@ fn modify(s: &mut impl Sensor, reg: u8, mask: u8, bits: u8) -> Option<()> {
     put(s, reg, (old & !mask) | (bits & mask))
 }
 
-/// 把持久槽重放到传感器。要求总线已唤醒；无论成败都会切回 bank 0。
+/// 把持久槽里的手感设置重放到传感器；扫描率和帧同步由 `dispatch` 和 `sync` 在进入模式时处理。要求总线已唤醒；无论成败都会切回 bank 0。
 ///
 /// 任何一次写失败都立即停下：bank 切换失败后继续写，会写进错误的 bank。
 pub fn apply(s: &mut impl Sensor, slot: Slot) -> bool {
@@ -143,36 +145,26 @@ fn replay(s: &mut impl Sensor, slot: Slot) -> Option<()> {
     put(s, BANK, 12)?;
     put(s, 0x4D, slot.land_a)?;
     put(s, BANK, 24)?;
-    put(s, 0x54, slot.land_b)?;
+    put(s, 0x54, slot.land_b)
+}
 
-    // 0x41 = 原厂 40 拍锁相训练完成后的运行态。其他值说明处在 Mode E、训练中或已异步，一律不碰。
-    if !(on(flag::SYNC_OFF) || on(flag::SCAN_16K)) || s.read(0x40)? != 0x41 {
-        return Some(());
+/// 原厂模式函数先在没有帧同步的状态下配好传感器，提交之后才另外打开它：启动、对齐 40 拍、写分频、锁定。
+/// 这几步都是写 bank 24，这里决定每一步实际写什么：关帧同步就是从头不打开，16K 就是锁定前换掉 8K 的分频。
+pub fn sync(slot: Slot, reg: u8, val: u8) -> u8 {
+    let on = |f: u8| slot.active() && slot.flags & f != 0;
+    match (reg, val) {
+        (0x40 | 0x43, _) if on(flag::SYNC_OFF) => 0,
+        (0x41, 0x11) if on(flag::SCAN_16K) => 0x10,
+        _ => val,
     }
-    let div = s.read(0x41)?;
-    if !on(flag::SYNC_OFF) {
-        if div == 0x11 {
-            put(s, 0x41, 0x10)?; // 8K 锁相 -> 16K 锁相
-        }
-        return Some(());
-    }
-    put(s, BANK, 6)?;
-    // (分频, 帧周期) 必须是原厂 Mode A..D 的配对；Mode E 是 (0x14, 0x0D)，在这里被排除。
-    let div = match (div, s.read(0x57)?) {
-        (0x11, 0x64) if on(flag::SCAN_16K) => 0x10,
-        (0x11, 0x64) | (0x12, 0x32) | (0x13 | 0x14, 0x19) => div,
-        _ => return Some(()),
-    };
-    put(s, BANK, 24)?;
-    put(s, 0x40, 0x00)?;
-    put(s, 0x41, div)?;
-    put(s, 0x46, 0x00)?;
-    put(s, BANK, 7)?;
-    put(s, 0x40, 0x41)?; // 开启事务
-    put(s, BANK, 6)?;
-    put(s, 0x53, 0x01)?;
-    put(s, BANK, 7)?;
-    put(s, 0x40, 0x40) // 提交
+}
+
+/// 保存后要不要马上重新进入模式：扫描率或帧同步变了就要。
+/// 唯独把关着的帧同步开回来不要，等下次进入模式（重启，或无线下切换回报率）再生效。
+fn needs_reenter(old: Slot, new: Slot) -> bool {
+    let mode = |s: Slot| if s.active() { (s.fps, s.flags & (flag::SCAN_16K | flag::SYNC_OFF)) } else { (0, 0) };
+    let off = |s| mode(s).1 & flag::SYNC_OFF != 0;
+    mode(old) != mode(new) && (off(new) || !off(old))
 }
 
 /// 原厂主循环要进入模式 `requested`（0=8K 1=4K 2=2K 3=1K）时，实际该进哪个。
@@ -236,9 +228,13 @@ pub fn handle(req: Request, dev: &mut impl Device) -> Result<(), Status> {
                 let slot = Slot { magic, flags, deadzone, land_a, land_b, fps, reserved: [0; 2] };
                 (slot, slot)
             };
+            let old = dev.load();
             let saved = dev.store(slot);
             // 寄存器没写成不算失败：槽已保存，下次进入模式时会重放。
             dev.with_sensor(|s| apply(s, live));
+            if needs_reenter(old, slot) {
+                dev.reenter();
+            }
             if !saved {
                 return Err(Status::Failed);
             }

@@ -16,6 +16,7 @@ fn main() {
         ("sensor_sleep", SENSOR_SLEEP | 1),
         ("sched_lock", SCHED_LOCK | 1),
         ("sched_unlock", SCHED_UNLOCK | 1),
+        ("sem_give", SEM_GIVE | 1),
         ("flash_save", FLASH_SAVE | 1),
         ("flash_flush", FLASH_FLUSH | 1),
         ("stock_mode_a", MODE_ENTRY[0] | 1),

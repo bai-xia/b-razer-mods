@@ -27,6 +27,13 @@ pub const SENSOR_SLEEP: u32 = 0x0807_9C3C;
 /// 包住唤醒到释放之间的全部 SPI 操作，载荷照做，否则换到一半的 bank 会被别人改掉。
 pub const SCHED_LOCK: u32 = 0x0809_0AB8;
 pub const SCHED_UNLOCK: u32 = 0x0809_0B54;
+/// Zephyr `k_sem_give()`。
+pub const SEM_GIVE: u32 = 0x0808_F7C0;
+/// 主循环 0x08052A50 等的信号量。每醒一次，就把当前模式和该用的模式比一遍，不同才调用模式函数。
+/// 原厂的定时器和回报率切换都给它发信号。传感器休眠时它不比较，醒来后的那一轮再比。
+pub const LOOP_SEM: u32 = 0x0400_442C;
+/// u8 当前模式：Mode A..E = 0x14..0x18，开机时是 0。只有主循环读写它，清零就会重新进入模式。
+pub const CURRENT_MODE: u32 = 0x0400_BDEE;
 /// `void flash_save(block)`：只在 FLASH_DIRTY 里置位。主循环平时只有 A001 也脏时才落盘，
 /// 所以单独用它保存 A102，马上断电会丢。
 pub const FLASH_SAVE: u32 = 0x0805_5F24;
@@ -47,6 +54,15 @@ pub const MODE_ENTRY: [u32; 4] = [0x0807_9DE8, 0x0807_A09C, 0x0807_A340, 0x0807_
 /// 要替换的 `bl sensor_sleep`：Mode A..D 末尾，以及空闲唤醒函数 0x0807AC28 末尾。
 /// 后者会无条件把 b0:40 bit7（禁用休息模式）置回 1，而且不会重新进入任何 Mode。
 pub const MODE_EXIT_CALL: [u32; 5] = [0x0807_A080, 0x0807_A31E, 0x0807_A5C4, 0x0807_A868, 0x0807_AC54];
+/// Mode A..D 打开帧同步的 `bl sensor_write`，每档依次是启动（b24:40=0x11）、对齐（b24:43=0x80）、锁定（b24:40=0x41）；
+/// 最后一个是 Mode A 写 8K 分频（b24:41=0x11）的地方，只有这一档能换成 16K。
+pub const SYNC_WRITE_CALL: [u32; 13] = [
+    0x0807_9FF2, 0x0807_9FFC, 0x0807_A04E,
+    0x0807_A2A0, 0x0807_A2AA, 0x0807_A2EC,
+    0x0807_A544, 0x0807_A54E, 0x0807_A592,
+    0x0807_A7E8, 0x0807_A7F2, 0x0807_A836,
+    0x0807_A044,
+];
 /// (调用点, 模式下标)。Mode A 的两处（0x08052AA0、0x08052B00）不用挂：8K 不会再被改道。
 pub const MODE_CALL: [(u32, usize); 4] = [
     (0x0805_2B38, 1),

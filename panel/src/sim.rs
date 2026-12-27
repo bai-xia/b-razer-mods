@@ -1,7 +1,7 @@
 //! 模拟鼠标：没有硬件时用于界面演示和协议测试。0B:86 直接跑真正的固件逻辑。
 use crate::mouse::*;
 use std::collections::HashMap;
-use vv4_firmware::{Device, Request, Sensor, Slot, apply, dispatch, handle};
+use vv4_firmware::{Device, Request, Sensor, Slot, apply, dispatch, handle, sync};
 
 pub struct Sim {
     pub wired: bool,
@@ -72,7 +72,7 @@ impl Sim {
             _ => 3,
         };
         let (div, lock, period) = [(0x11, 0x80, 0x64), (0x12, 0, 0x32), (0x13, 0, 0x19), (0x14, 0, 0x19)][dispatch(asked, slot) as usize];
-        self.regs.extend([((24, 0x40), 0x41), ((24, 0x41), div), ((24, 0x46), lock), ((6, 0x57), period), ((6, 0x53), 2)]);
+        self.regs.extend([((24, 0x40), sync(slot, 0x40, 0x41)), ((24, 0x41), sync(slot, 0x41, div)), ((24, 0x46), lock), ((6, 0x57), period), ((6, 0x53), 2)]);
         apply(self, slot);
     }
 
@@ -197,5 +197,8 @@ impl Device for Sim {
     fn store(&mut self, slot: Slot) -> bool {
         self.hook = Some(slot);
         true
+    }
+    fn reenter(&mut self) {
+        self.restart();
     }
 }

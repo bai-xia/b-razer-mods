@@ -8,7 +8,7 @@ fn main() {}
 mod payload {
     use core::ffi::c_void;
     use core::ptr::{read_volatile, write_volatile};
-    use vv4_firmware::{ARGS, Request, Sensor, Slot, apply, dispatch, handle, stock};
+    use vv4_firmware::{ARGS, Request, Sensor, Slot, apply, dispatch, handle, stock, sync};
 
     unsafe extern "C" {
         fn sensor_write(handle: *mut c_void, reg: u32, val: u32) -> i32;
@@ -17,6 +17,7 @@ mod payload {
         fn sensor_sleep();
         fn sched_lock();
         fn sched_unlock();
+        fn sem_give(sem: *mut c_void);
         fn flash_save(block: u32, index: u32);
         fn flash_flush();
         fn stock_mode_a();
@@ -35,6 +36,7 @@ mod payload {
         mode_exit: unsafe extern "C" fn(),
         /// Mode B、C、D
         mode: [unsafe extern "C" fn(); 3],
+        sync_write: unsafe extern "C" fn(*mut c_void, u32, u32) -> i32,
     }
     #[used]
     #[unsafe(no_mangle)]
@@ -44,6 +46,7 @@ mod payload {
         command,
         mode_exit,
         mode: [mode::<1>, mode::<2>, mode::<3>],
+        sync_write,
     };
 
     struct Spi(*mut c_void);
@@ -106,6 +109,12 @@ mod payload {
         fn store(&mut self, slot: Slot) -> bool {
             store_slot(slot)
         }
+        fn reenter(&mut self) {
+            unsafe {
+                write_volatile(stock::CURRENT_MODE as *mut u8, 0);
+                sem_give(stock::LOOP_SEM as *mut c_void);
+            }
+        }
     }
 
     /// 由 cmd 0x8E 处理体改写成的 `mov r0, r4; bl command; pop {r4,r5,r6,pc}` 调用。
@@ -144,6 +153,11 @@ mod payload {
                 _ => stock_mode_d(),
             }
         }
+    }
+
+    /// 替换 Mode A..D 打开帧同步的那几处 `bl sensor_write`；此刻总线已唤醒并上锁，选中的是 bank 24。
+    unsafe extern "C" fn sync_write(handle: *mut c_void, reg: u32, val: u32) -> i32 {
+        unsafe { sensor_write(handle, reg, sync(load_slot(), reg as u8, val as u8).into()) }
     }
 
     #[panic_handler]

@@ -1,7 +1,7 @@
 """离机验证：在 Unicorn 里执行打过补丁的真实固件镜像。
 
 跑的是镜像自己的启动搬运、HID 命令处理、配置块落盘/加载和载荷代码；
-只有传感器 SPI、NV 存储、日志和内核调度原语用 Python 顶替。
+只有传感器 SPI、对齐帧同步的定时器、NV 存储、日志和内核调度原语用 Python 顶替。
 
   python emu.py patched.bin            自检：核对 SPI 事务、模式改道、断电保持、栈用量
   python emu.py patched.bin --serve [wired]   从标准输入逐行读十六进制 HID 报文，给 Rust 集成测试用
@@ -24,6 +24,11 @@ EXITS = [0x0807A080, 0x0807A31E, 0x0807A5C4, 0x0807A868, 0x0807AC54]  # 最后�
 IDLE, WAKE = 0x0807AC7C, 0x0807AC28
 CALLS = [(0x08052AA0, 0), (0x08052B00, 0), (0x08052B38, 1), (0x08052B4E, 2), (0x08052B7C, 3), (0x08052BA8, 3)]
 MODES = [0x08079DE8, 0x0807A09C, 0x0807A340, 0x0807A5E4]
+MODE_E = 0x0807A888
+# 主循环：检查该用哪个模式，和当前的不同就调用对应的模式函数
+LOOP, LOOP_END, LOOP_R6 = 0x08052A80, 0x08052AD6, 0x04008C70
+LOOP_SEM = 0x0400442C  # 主循环等的信号量
+SENSOR_ON, BEAT_DONE, BATTERY = 0x0400BDEF, 0x0400C3F2, 0x0400BE13
 # Mode A..D、E 结束时的 (b24:41, b24:46, b6:57)
 MODE_REGS = [(0x11, 0x80, 0x64), (0x12, 0, 0x32), (0x13, 0, 0x19), (0x14, 0, 0x19), (0x14, 0, 0x0D)]
 REGS = [UC_ARM_REG_R4, UC_ARM_REG_R5, UC_ARM_REG_R6, UC_ARM_REG_R7, UC_ARM_REG_R8, UC_ARM_REG_R9, UC_ARM_REG_R10, UC_ARM_REG_R11]
@@ -36,7 +41,7 @@ class Firmware:
         self.nv = {} if nv is None else nv
         self.wired, self.event = wired, None
         self.sensor, self.bank, self.log, self.awake = {}, 0, [], 0
-        self.fail_after = None
+        self.fail_after, self.beats, self.woken = None, 0, False
         self.locked, self.unlocked_spi = 0, False
         self.set_mode(0)
         u = self.u = Uc(UC_ARCH_ARM, UC_MODE_THUMB | UC_MODE_MCLASS)
@@ -59,10 +64,17 @@ class Firmware:
             0x08079C88: lambda *a: 0,  # 传感器批量写
             0x08052D00: lambda pin, *a: pin == 0x19 and self.wired,  # 读 GPIO；0x19 = USB 供电
             0x08053410: self.post_rate,
+            0x0808F7C0: self.sem_give,
+            # 帧同步对齐用的拍子：等一拍、发一拍、批量读、准备定时器、用定时器数完 40 拍
+            0x08051D80: lambda *a: 1,
+            0x080C577E: lambda *a: self.beat(1),
+            0x08079DA0: lambda *a: 0,
+            0x08051DF4: lambda *a: self.beat_flag(0),
+            0x08051E48: lambda *a: self.beat(40) or self.beat_flag(1),
             **dict.fromkeys([
                 0x080CEA48, 0x080CE2D0, 0x04022BB4, 0x04022BE4,  # 日志（后两个在 RAM 里）
                 0x080CE4E0,  # 延时
-                0x080913B0, 0x08091428, 0x0808F7C0, 0x080CE6E8,  # 唤醒等待者、信号量、提交工作项
+                0x080913B0, 0x08091428, 0x080CE6E8,  # 唤醒等待者、提交工作项
                 0x0808C7B4, 0x0808C804, 0x08052CCC,  # 退出低功耗、按回报率调 CPU 频率
             ], lambda *a: 0),
         }
@@ -76,7 +88,10 @@ class Firmware:
         self.call(0x08055FA4)  # 从 NV 加载配置块，缺失或 CRC 错就装出厂默认
         u.mem_write(LINK_STATE, bytes([4 if wired else 1]))
         u.mem_write(SENSOR_READY, b"\1")
+        u.mem_write(SENSOR_ON, b"\1")
+        u.mem_write(BATTERY, bytes([171]))  # 67%；电量是 0 的话，1000 Hz 及以下会进低电量模式
         self.run(0x0807CA8A, 0x0807CAAE)  # 传感器初始化的末段：恢复抬起高度
+        self.main_loop()
 
     def set_mode(self, m):
         div, lock, period = MODE_REGS[m]
@@ -86,7 +101,30 @@ class Firmware:
             (0, 0): 0x5A,
         }
 
+    def main_loop(self):
+        self.u.reg_write(UC_ARM_REG_R6, LOOP_R6)
+        self.run(LOOP, LOOP_END)
+        assert self.awake == 0 and self.bank == 0 and self.locked == 0
+
+    def wake_loop(self):
+        """主循环的优先级比处理 HID 命令的线程高，收到信号就会先跑完一轮。"""
+        if self.woken:
+            self.woken = False
+            self.main_loop()
+
     # ---- 顶替的底层函数 ----
+    def sem_give(self, sem, *_):
+        self.woken |= sem == LOOP_SEM
+        return 0
+
+    def beat(self, n):
+        self.beats += n
+        return 0
+
+    def beat_flag(self, v):
+        self.u.mem_write(BEAT_DONE, bytes([v]))
+        return 0
+
     def broken(self):
         if self.fail_after is None:
             return False
@@ -149,6 +187,7 @@ class Firmware:
             self.event = None
             self.u.mem_write(RETURN + 0x100, ev)
             self.call(0x080532E0, RETURN + 0x100)
+            self.main_loop()  # 原厂定时器 0x08052060 每一拍都会唤醒主循环
 
     def stage(self, n):
         """无线协处理器执行按键动作 06/03 后发来的事件；它只检查 n <= 5，固件也不和档位数比较。"""
@@ -176,6 +215,7 @@ class Firmware:
         u.reg_write(UC_ARM_REG_LR, RETURN | 1)
         u.reg_write(UC_ARM_REG_R0, r0)
         self.min_sp = STACK
+        u.ctl_flush_tb()  # 跑过的代码有缓存，不清掉就不理会新的停止位置
         try:
             u.emu_start(start | 1, stop, count=2_000_000)
         except UcError as e:
@@ -195,7 +235,9 @@ class Firmware:
         u.mem_write(PENDING, b"\1")
         self.stack = self.run(0x08055DFC, 0x08055E68)
         assert self.awake == 0 and self.bank == 0 and self.locked == 0
-        return b"\0" + bytes(u.mem_read(REPORT, 90))
+        reply = b"\0" + bytes(u.mem_read(REPORT, 90))
+        self.wake_loop()
+        return reply
 
     def shutdown(self):
         self.call(0x08056320, 0)  # 固件休眠/关机前的“全部落盘”
@@ -203,6 +245,9 @@ class Firmware:
 
     def reboot(self, image):
         return Firmware(image, self.nv, self.wired)
+
+
+SYNC = [(24, 0x40), (24, 0x41), (24, 0x46), (6, 0x57), (6, 0x53)]
 
 
 def frame(cls, cmd, args, size=None, tx=0x1F):
@@ -242,19 +287,6 @@ def expected(slot, regs):
     w(6, 0x6B, rd(6, 0x6B) & 0xC0 | dz & 0x3F)
     w(12, 0x4D, la)
     w(24, 0x54, lb)
-    if flags & 0x18 and rd(24, 0x40) == 0x41:
-        div = rd(24, 0x41)
-        if flags & 0x10:
-            pair = (div, rd(6, 0x57))
-            if pair in ((0x11, 0x64), (0x12, 0x32), (0x13, 0x19), (0x14, 0x19)):
-                w(24, 0x40, 0)
-                w(24, 0x41, 0x10 if div == 0x11 and flags & 8 else div)
-                w(24, 0x46, 0)
-                w(7, 0x40, 0x41)
-                w(6, 0x53, 1)
-                w(7, 0x40, 0x40)
-        elif div == 0x11:
-            w(24, 0x41, 0x10)
     log.append(("w", bank[0], 0x7F, 0))
     return log, s
 
@@ -285,6 +317,32 @@ def selftest(image):
                 assert [u.reg_read(r) for r in REGS] == keep, "破坏了被调用者保存寄存器"
                 assert u.reg_read(UC_ARM_REG_SP) == STACK
                 checks += 1
+
+    # 1b. 把原厂模式函数从头跑到尾，核对它打开帧同步的那几步实际写了什么
+    start = lambda div, on: [(0x40, 0)] + [(0x40, on and 0x11), (0x43, on and 0x80), (0x43, 0), (0x41, div), (0x40, on and 0x41)]
+    for m, entry in enumerate(MODES + [MODE_E]):
+        div, lock, period = MODE_REGS[m]
+        base = None
+        for magic, flags in [(0, 0x18)] + [(0xA5, f) for f in range(32)]:
+            u.mem_write(SLOT, bytes([magic, flags, 0x28, 2, 0x20, 0, 0, 0]))
+            fw.sensor = {(0, 0): 0x5A, (5, 0x44): 0x44, (6, 0x6B): 0x28}
+            fw.log, fw.awake, fw.beats, fw.unlocked_spi = [], 0, 0, False
+            for r in REGS:
+                u.reg_write(r, 0x33330000)
+            worst = max(worst, fw.call(entry))
+            assert all(u.reg_read(r) == 0x33330000 for r in REGS), "破坏了被调用者保存寄存器"
+            assert fw.awake == 0 and fw.bank == 0 and fw.locked == 0 and not fw.unlocked_spi and fw.beats == 40
+            ours = magic == 0xA5 and m < 4  # Mode E（低电量）完全不动
+            on, fast = not (ours and flags & 0x10), ours and flags & 8 and m == 0
+            want = 0x10 if fast else div
+            got = [(r, v) for op, b, r, v in fw.log if op == "w" and b == 24 and r in (0x40, 0x41, 0x43)]
+            assert got == start(want, on), (m, flags, got)
+            assert [fw.sensor[k] for k in SYNC] == [on and 0x41, want, lock, period, 2], (m, flags)
+            # 除了这几步和末尾重放的手感设置，其余写入必须和原厂一模一样
+            rest = [e for e in fw.log if e[1:3] not in ((24, 0x40), (24, 0x41), (24, 0x43))]
+            base = base or rest
+            assert rest[:len(base)] == base and (magic == 0xA5 or rest == base), (m, flags)
+            checks += 1
 
     # 2. SPI 的第 n 步出错：之后只允许再选回 bank 0，总线和锁照样释放
     raw = bytes([0xA5, 0x1F, 1, 2, 3, 4, 0, 0])
@@ -346,9 +404,29 @@ def selftest(image):
     hid_stack = fw.stack
     assert not fw.unlocked_spi, "HID 命令没锁调度器就访问了传感器"
     assert (r[1], r[9]) == (2, 0xAA)
-    assert [fw.sensor[k] for k in ((24, 0x40), (24, 0x41), (24, 0x46), (6, 0x57), (6, 0x53))] == [0, 0x10, 0, 0x64, 1]
+    assert [fw.sensor[k] for k in SYNC] == [0, 0x10, 0x80, 0x64, 2], "保存后没有马上重新进入模式"
     fw = fw.reboot(image)
+    assert [fw.sensor[k] for k in SYNC] == [0, 0x10, 0x80, 0x64, 2], "重启后没有按设置进入模式"
     assert hid(0x0B, 0x86, [4] + [0] * 6)[9:16] == bytes([0xAA, 0xA5, 0x1D, 0, 2, 2, 4]), "断电后槽丢失"
+    # 开回帧同步要等重启；只改手感不重新进入模式
+    for args, want in ([3, 0x0D, 0, 2, 2, 4], [0, 0x10]), ([3, 0x0C, 0, 2, 2, 4], [0, 0x10]):
+        fw.beats = 0
+        assert hid(0x0B, 0x86, args)[1] == 2
+        assert [fw.sensor[k] for k in SYNC[:2]] == want and fw.beats == 0
+    fw = fw.reboot(image)
+    assert [fw.sensor[k] for k in SYNC] == [0x41, 0x10, 0x80, 0x64, 2]
+    # 传感器休眠时保存：先不动它，醒来后主循环再转一轮就生效
+    fw.u.mem_write(SENSOR_ON, b"\0")
+    assert hid(0x0B, 0x86, [3, 0x14, 0, 2, 2, 0])[1] == 2
+    assert fw.sensor[24, 0x40] == 0x41
+    fw.u.mem_write(SENSOR_ON, b"\1")
+    fw.main_loop()
+    assert [fw.sensor[k] for k in SYNC] == [0, 0x11, 0x80, 0x64, 2]
+    # 低电量模式里保存：扫描率和帧同步保持原厂
+    low = Firmware(image, wired=False)
+    low.u.mem_write(BATTERY, b"\0")
+    low.hid(frame(0x0B, 0x86, [3, 0x10, 0x28, 2, 0x20, 0]))
+    assert [low.sensor[k] for k in SYNC] == [0x41, 0x14, 0, 0x0D, 2]
     for bad in ([1, 0x20, 0, 0], [1, 0, 0x7F, 0], [3, 0x20, 0, 0, 0, 0], [3, 0, 0x40, 0, 0, 0], [3, 0, 0, 0, 0, 5]):
         fw.log = []
         assert hid(0x0B, 0x86, bad)[1] == 3 and fw.log == []

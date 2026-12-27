@@ -2,7 +2,7 @@
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::io::{Cursor, Read, Write};
-use vv4_firmware::{PAYLOAD_MAGIC, ROLLBACK_VERSION, VERSION, stock::*};
+use vv4_firmware::{PACKAGE_VERSION, PAYLOAD_MAGIC, VERSION, stock::*};
 
 pub const UPDATER_URL: &str = "https://dl.razerzone.com/drivers/ViperV4Pro/win/D00937B5E998B0489F3D98DAD62F9B2F/ViperV4Pro_00E600E5_FirmwareUpdater_v1.04.01_r1.exe";
 const UPDATER_SHA: &str = "adee072a5ce007923e545b8b9885c1e5aa8593651b94ae449ee8a43a218e9df9";
@@ -75,13 +75,13 @@ pub fn patch_image(stock: &[u8]) -> Res<Vec<u8>> {
     let word = |i: usize| u32::from_le_bytes(PAYLOAD[i * 4..][..4].try_into().unwrap());
     let entry = |i: usize| {
         let a = word(i);
-        let inside = (PAYLOAD_ADDR + 24..PAYLOAD_ADDR + PAYLOAD.len() as u32).contains(&a);
+        let inside = (PAYLOAD_ADDR + 28..PAYLOAD_ADDR + PAYLOAD.len() as u32).contains(&a);
         if inside && a & 1 == 1 { Ok(a) } else { Err(format!("载荷入口 {i} 无效：{a:#x}")) }
     };
     if !PAYLOAD.starts_with(&PAYLOAD_MAGIC) || !PAYLOAD.len().is_multiple_of(4) || PAYLOAD.len() > PAYLOAD_MAX as usize {
         return Err("内嵌载荷损坏".into());
     }
-    let (command, mode_exit) = (entry(1)?, entry(2)?);
+    let (command, mode_exit, sync_write) = (entry(1)?, entry(2)?, entry(6)?);
 
     let mut img = Image { bytes: stock.to_vec(), touched: vec![] };
     let new_len = IMAGE_LEN + PAYLOAD.len() as u32;
@@ -101,6 +101,10 @@ pub fn patch_image(stock: &[u8]) -> Res<Vec<u8>> {
     }
     for (site, mode) in MODE_CALL {
         img.replace(site, &bl(site, MODE_ENTRY[mode]), &bl(site, entry(2 + mode)?))?;
+    }
+
+    for site in SYNC_WRITE_CALL {
+        img.replace(site, &bl(site, SENSOR_WRITE), &bl(site, sync_write))?;
     }
 
     // 载荷盖掉旧 TLV，新 TLV 紧随其后；再往后必须还是擦除态
@@ -184,7 +188,7 @@ fn pe_checksum(pe: &[u8]) -> u32 {
     sum + pe.len() as u32
 }
 
-fn repack(updater: &[u8], image: &[u8], version: [u8; 3]) -> Res<Vec<u8>> {
+fn repack(updater: &[u8], image: &[u8]) -> Res<Vec<u8>> {
     let mut r = read_resources(updater)?;
     let names = resource_offsets(&r);
     for (o, chunk) in chunk_offsets(&names).into_iter().zip(image.chunks(1024)) {
@@ -192,7 +196,7 @@ fn repack(updater: &[u8], image: &[u8], version: [u8; 3]) -> Res<Vec<u8>> {
     }
     // 等长改写，前面还有 1 字节长度（7）
     let at = names["DevFWVer2"] + 1;
-    r[at..at + 7].copy_from_slice(version_string(version).as_bytes());
+    r[at..at + 7].copy_from_slice(version_string(PACKAGE_VERSION).as_bytes());
 
     let zip = || -> zip::result::ZipResult<Vec<u8>> {
         let mut src = zip::ZipArchive::new(Cursor::new(zip_part(updater)))?;
@@ -230,7 +234,7 @@ fn repack(updater: &[u8], image: &[u8], version: [u8; 3]) -> Res<Vec<u8>> {
 pub enum Package {
     /// 打过补丁的固件
     Custom,
-    /// 原封不动的原厂固件，只是包版本号更高，好让官方更新器愿意“升级”回去
+    /// 原封不动的原厂固件
     Rollback,
 }
 
@@ -252,8 +256,8 @@ impl Package {
         check_updater(updater)?;
         let stock = extract_image(updater)?;
         match self {
-            Package::Custom => repack(updater, &patch_image(&stock)?, VERSION),
-            Package::Rollback if sha(&stock) == IMAGE_SHA => repack(updater, &stock, ROLLBACK_VERSION),
+            Package::Custom => repack(updater, &patch_image(&stock)?),
+            Package::Rollback if sha(&stock) == IMAGE_SHA => repack(updater, &stock),
             Package::Rollback => Err("原厂固件镜像的 SHA-256 不符".into()),
         }
     }
@@ -273,8 +277,8 @@ mod tests {
     #[test]
     fn file_name_carries_version() {
         assert!(Package::Custom.file_name().contains(&version_string(VERSION)));
-        assert!(version_string(ROLLBACK_VERSION) > version_string(VERSION));
-        assert!([VERSION, ROLLBACK_VERSION].iter().all(|&v| version_string(v).len() == 7));
+        assert!(version_string(PACKAGE_VERSION) > version_string(VERSION));
+        assert!([VERSION, PACKAGE_VERSION].iter().all(|&v| version_string(v).len() == 7));
     }
 
     /// 需要官方更新器（版权原因不入库）：VV4_UPDATER=路径 cargo test -- --ignored
@@ -305,6 +309,7 @@ mod tests {
                     let diff = (0..x.len()).filter(|&i| x[i] != y[i]).count();
                     let names = resource_offsets(&y);
                     assert_eq!(&y[names["DevFWVer1"] + 1..][..7], b"1.04.01");
+                    assert_eq!(&y[names["DevFWVer2"] + 1..][..7], version_string(PACKAGE_VERSION).as_bytes());
                     let image = extract_image(&exe).unwrap();
                     let fw = (0..stock.len()).filter(|&i| image[i] != stock[i]).count();
                     assert!((1..=7).contains(&(diff - fw)));
