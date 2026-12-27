@@ -1,27 +1,73 @@
 //! 雷蛇鼠标的 HID 协议：报文编解码、读写各项设置、按差异应用。
 //! 命令格式以各款原厂固件的反汇编为准，并在模拟器里跑过。
+use crate::patch::{self, Firmware};
 use serde::{Deserialize, Serialize};
 use std::{fmt, thread::sleep, time::Duration};
-use vv4_firmware::{ACK, Slot, flag, op};
+use vv4_firmware::{ACK, Slot, flag, op, trio};
 
 /// 一款鼠标。设置命令的格式都一样，不一样的只有这些。
-#[derive(Debug, PartialEq)]
 pub struct Product {
     pub name: &'static str,
     pub wired: u16,
     pub receiver: u16,
     pub max_dpi: u16,
-    /// 有固件补丁
-    pub patch: bool,
+    /// 自带的接收器能到的最高回报率。1000 的那款只用旧的回报率命令。
+    pub max_rate: u32,
     /// 画了它的图
     pub picture: bool,
     /// 接收器上有三个能分别设置的灯
     pub leds: bool,
+    /// 有旋转角度和动态灵敏度
+    pub tuning: bool,
+    /// 固件补丁用 `trio` 那套传感器设置，而不是毒蝰 V4 Pro 的。没在真鼠标上试过。
+    pub trio: bool,
+    pub firmware: &'static Firmware,
 }
-pub static PRODUCTS: [Product; 2] = [
-    Product { name: "Viper V4 Pro", wired: 0x00E5, receiver: 0x00E6, max_dpi: 50000, patch: true, picture: true, leds: true },
-    Product { name: "Viper V3 Pro", wired: 0x00C0, receiver: 0x00C1, max_dpi: 35000, patch: false, picture: false, leds: false },
+pub static PRODUCTS: [Product; 4] = [
+    Product {
+        name: "Viper V4 Pro", wired: 0x00E5, receiver: 0x00E6, max_dpi: 50000, max_rate: 8000,
+        picture: true, leds: true, tuning: true, trio: false, firmware: &patch::VIPER_V4_PRO,
+    },
+    Product {
+        name: "Viper V3 Pro", wired: 0x00C0, receiver: 0x00C1, max_dpi: 35000, max_rate: 8000,
+        picture: false, leds: false, tuning: true, trio: true, firmware: &patch::VIPER_V3_PRO,
+    },
+    Product {
+        name: "DeathAdder V4 Pro", wired: 0x00BE, receiver: 0x00BF, max_dpi: 45000, max_rate: 8000,
+        picture: false, leds: true, tuning: true, trio: true, firmware: &patch::DEATHADDER_V4_PRO,
+    },
+    Product {
+        name: "DeathAdder V3 Pro", wired: 0x00B6, receiver: 0x00B7, max_dpi: 30000, max_rate: 1000,
+        picture: false, leds: false, tuning: false, trio: true, firmware: &patch::DEATHADDER_V3_PRO,
+    },
 ];
+impl PartialEq for Product {
+    fn eq(&self, other: &Self) -> bool {
+        self.wired == other.wired
+    }
+}
+impl fmt::Debug for Product {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str(self.name)
+    }
+}
+impl Product {
+    /// 原厂手感对应的传感器设置
+    pub fn stock_slot(&self) -> Slot {
+        if self.trio { trio::STOCK } else { Slot::STOCK }
+    }
+    /// 这份传感器设置能不能写进这款鼠标
+    pub fn takes(&self, s: &Slot) -> bool {
+        let landing = (s.land_a, s.land_b);
+        let follow = landing == (trio::FOLLOW, trio::FOLLOW);
+        !s.active()
+            || if self.trio {
+                s.fps == 0 && s.flags & (flag::ANGLE_SNAP | flag::DOWNSHIFT) == 0 && (follow || landing == (trio::NO_SMOOTHING, trio::NO_SMOOTHING))
+            } else {
+                !follow
+            }
+    }
+}
 pub const VID: u16 = 0x1532;
 pub const NOT_FOUND: &str = "没有找到支持的鼠标";
 const TX_MOUSE: u8 = 0x1F;
@@ -184,6 +230,8 @@ pub struct Settings {
     /// 固件补丁的持久槽；None = 没打补丁
     #[serde(with = "slot_serde")]
     pub slot: Option<Slot>,
+    /// 只在导出的文件里有用：`slot` 是 `Product::trio` 那套。同一个数在两套设置里意思不同，不能混用。
+    pub trio: bool,
 }
 
 /// 每个设置项展开一次，按界面上的顺序。true 表示断电后本来就读不到，读不到不等于没有。
@@ -215,15 +263,17 @@ impl Settings {
         each_field!(go);
     }
     /// 导入配置：只取文件里有、当前鼠标也读得到的项。
-    pub fn import(&mut self, file: &Settings) {
+    pub fn import(&mut self, file: &Settings, product: &Product) {
+        let slot = self.slot;
         macro_rules! go {
             ($f:ident, $name:literal, $volatile:literal) => {
-                if file.$f.is_some() && (self.$f.is_some() || $volatile) {
+                if file.$f.is_some() && (self.$f.is_some() || $volatile && product.tuning) {
                     self.$f.clone_from(&file.$f);
                 }
             };
         }
         each_field!(go);
+        self.slot = self.slot.filter(|s| file.trio == product.trio && product.takes(s)).or(slot);
     }
     /// 与鼠标里不同的项目名
     pub fn changes(&self, device: &Settings) -> Vec<&'static str> {
@@ -353,7 +403,7 @@ impl Mouse<'_> {
         Ok(Info {
             product,
             wired: self.0.wired(),
-            max_rate: if self.old_rate() { 1000 } else { 8000 },
+            max_rate: if self.old_rate() { 1000 } else { product.max_rate },
             version: [v[0], v[1], v[2]],
             edition: if product.picture { self.cmd(0x00, 0x86, &[0; 3]).ok().map(|a| a[1]) } else { None },
             receiver: self.receiver(0x00, 0x93, &[0; 8]).ok().map(|a| [a[0], a[1], a[2]]),
@@ -375,6 +425,7 @@ impl Mouse<'_> {
             curve: self.curve().ok(),
             buttons: self.buttons().ok(),
             slot: self.slot().ok(),
+            trio: false,
         }
     }
 
@@ -424,14 +475,18 @@ impl Mouse<'_> {
         Ok(self.cmd(0x00, 0xC0, &[selector, 0])?[1])
     }
     /// 上一代鼠标插线或配普通接收器时不认 00:C0，要用 00:85。它最高 1000 Hz，编号是新命令的 1/8。
+    /// 最高就是 1000 Hz 的那款也认 00:C0，但它读到的不是实际在用的回报率。
     fn old_rate(&mut self) -> bool {
-        self.rate_code(1) == Err(Error::Status(5))
+        self.0.product().max_rate == 1000 || self.rate_code(1) == Err(Error::Status(5))
     }
     fn rate(&mut self) -> Result<u32> {
-        let code = match self.rate_code(0) {
-            Ok(c) if c != 0 => c,
-            Err(Error::Status(5)) => self.cmd(0x00, 0x85, &[0])?[0].saturating_mul(8),
-            _ => self.rate_code(1)?,
+        let code = if self.old_rate() {
+            self.cmd(0x00, 0x85, &[0])?[0].saturating_mul(8)
+        } else {
+            match self.rate_code(0) {
+                Ok(c) if c != 0 => c,
+                _ => self.rate_code(1)?,
+            }
         };
         RATES.iter().find(|r| r.1 == code).map(|r| r.0).ok_or(Error::Mismatch("回报率"))
     }
@@ -451,8 +506,11 @@ impl Mouse<'_> {
             return if (0..6).any(same) { Ok(()) } else { Err(Error::Mismatch("回报率")) };
         }
         // 必须先写 selector 1：先写 0 会让固件认为“当前值已相同”而跳过落盘。
-        // 应答结果不看，以读回为准。
-        let _ = self.cmd(0x00, 0x40, &[1, code]);
+        // 除了明说不支持，应答结果都不看，以读回为准。
+        if self.cmd(0x00, 0x40, &[1, code]) == Err(Error::Status(5)) {
+            // 插线时这样的口上什么回报率都设不了，接收器还能用 1000 Hz 及以下
+            return invalid(if self.0.wired() { "USB 口速度不够，请换一个" } else { "USB 口速度不够，请换一个或调低回报率" });
+        }
         if self.wait_rate(code, 6, 150) {
             return Ok(());
         }
@@ -512,12 +570,15 @@ impl Mouse<'_> {
             return if a[3] <= 2 { Ok(Lod::Symmetric(a[3])) } else { Err(Error::Mismatch("抬起高度")) };
         }
         let a = self.send(0x0B, 0x85, 11, &[0, 4])?;
-        if a[3] > 25 || a[4] >= a[3] {
+        // DeathAdder V3 Pro 多回一个 4：[0, 4, 4, 0, 抬起, 落下]，其余三款是 [0, 4, _, 抬起, 落下]
+        let at = if self.0.product().wired == 0x00B6 { 4 } else { 3 };
+        let (lift, land) = (a[at], a[at + 1]);
+        if lift > 25 || land >= lift {
             return Err(Error::Mismatch("抬起高度"));
         }
-        Ok(Lod::Asymmetric { lift: a[3] + 1, land: a[4] + 1 })
+        Ok(Lod::Asymmetric { lift: lift + 1, land: land + 1 })
     }
-    /// 也供界面单独调用：原厂固件开机时只把对称档写进传感器，非对称值重启后要再发一次。
+    /// 也供界面单独调用：Viper V4 Pro 的原厂固件开机时只把对称档写进传感器，非对称值重启后要再发一次。
     pub fn set_lod(&mut self, l: &Lod) -> Result<()> {
         match *l {
             Lod::Symmetric(level @ 0..=2) => {
@@ -705,6 +766,9 @@ impl Mouse<'_> {
         if !s.active() {
             return self.clear_slot();
         }
+        if !self.0.product().takes(s) {
+            return invalid("这份传感器设置不是给这款鼠标的");
+        }
         self.hook(&[op::STORE, s.flags, s.deadzone, s.land_a, s.land_b, s.fps])?;
         check("传感器设置", self.slot()?, s)
     }
@@ -713,7 +777,11 @@ impl Mouse<'_> {
         self.hook(&[op::STORE, flag::CLEAR])?;
         check("传感器设置", self.slot()?.active(), &false)
     }
+    /// 只有 Viper V4 Pro 弄清楚了怎么从寄存器看出扫描率。
     pub fn sensor_mode(&mut self) -> Result<[u8; 5]> {
+        if self.0.product().trio {
+            return Err(Error::Status(5));
+        }
         let mut out = [0; 5];
         for (v, (bank, reg)) in out.iter_mut().zip(SYNC_REGS) {
             *v = self.hook(&[op::READ, bank, reg, 0])?[3];

@@ -1,12 +1,12 @@
 //! 载荷的纯逻辑：命令解析、持久槽、传感器寄存器重放、模式重定向。
-//! 不含任何地址访问，因此宿主机能直接单测；硬件访问都在 `main.rs`。
+//! 不含任何地址访问，因此宿主机能直接单测；硬件访问都在 `payload/`。
+//! 毒蝰 V4 Pro 的逻辑在这个文件，另外三款的在 `trio.rs`，命令格式一样。
 #![no_std]
 #[cfg(test)]
 extern crate std;
 
-pub mod stock {
-    include!("stock.rs");
-}
+pub mod stock;
+pub mod trio;
 
 /// 刷入后设备上报的版本，数字随便取，但要大于官方版本，第一段只能是一位数（更新器里只留了 7 个字符）。
 pub const VERSION: [u8; 3] = [6, 94, 20];
@@ -62,7 +62,7 @@ impl Slot {
         fps: 0,
         reserved: [0; 2],
     };
-    /// 原厂手感对应的取值，清槽时用它把寄存器写回去。
+    /// 毒蝰 V4 Pro 原厂手感对应的取值，清槽时用它把寄存器写回去。
     pub const STOCK: Self = Self {
         magic: Self::MAGIC,
         flags: flag::DISABLE_REST | flag::DOWNSHIFT,

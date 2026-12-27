@@ -1,4 +1,4 @@
-//! 注入原厂镜像的载荷入口。只在 thumbv7m-none-eabi 下有意义，宿主机编译时是空壳。
+//! 毒蝰 V4 Pro：注入原厂镜像的载荷入口。只在 thumbv7m-none-eabi 下有意义，宿主机编译时是空壳。
 #![cfg_attr(target_os = "none", no_std, no_main)]
 
 #[cfg(not(target_os = "none"))]
@@ -8,7 +8,7 @@ fn main() {}
 mod payload {
     use core::ffi::c_void;
     use core::ptr::{read_volatile, write_volatile};
-    use vv4_firmware::{ARGS, Request, Sensor, Slot, apply, dispatch, handle, stock, sync};
+    use vv4_firmware::{ARGS, Request, Sensor, Slot, apply, dispatch, handle, stock::viper_v4_pro as stock, sync};
 
     unsafe extern "C" {
         fn sensor_write(handle: *mut c_void, reg: u32, val: u32) -> i32;

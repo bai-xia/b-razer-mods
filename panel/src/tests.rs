@@ -1,5 +1,7 @@
 use crate::{mouse::*, sim::Sim};
-use vv4_firmware::{Slot, flag};
+use std::collections::BTreeMap;
+use vv4_firmware::stock::{self, Edits, Jump};
+use vv4_firmware::{Slot, flag, trio};
 
 /// 期望字节来自对两份独立客户端源码和原厂固件的比对，不是由被测代码算出来的。
 #[test]
@@ -40,9 +42,11 @@ fn changed(old: &Settings) -> Settings {
     want.sleep_s = Some(600);
     want.low_battery = Some(20);
     want.leds = want.leds.map(|_| [3, 2, 0]);
-    want.angle = Some(-6);
-    want.dynamic = Some(Dynamic { enabled: true, mode: 3, thresholds: [5, 0, 250, 15] });
-    want.curve = Some((0..250).map(|i| 0.5 + i as f32 / 100.0).collect());
+    want.angle = want.angle.map(|_| -6);
+    if want.dynamic.is_some() {
+        want.dynamic = Some(Dynamic { enabled: true, mode: 3, thresholds: [5, 0, 250, 15] });
+        want.curve = Some((0..250).map(|i| 0.5 + i as f32 / 100.0).collect());
+    }
     want.buttons.as_mut().unwrap()[4] = [2, 2, 1, 6, 0, 0, 0];
     want
 }
@@ -89,6 +93,29 @@ fn viper_v3_pro() {
         let mut fast = now.clone();
         fast.dpi.as_mut().unwrap().stages[0].x = 35050; // V4 Pro 可以，它不行
         assert!(m.apply(&now, &fast).is_err());
+    }
+}
+
+/// 另外三款的补丁：能存、能读、能关掉；毒蝰 V4 Pro 的设置写不进去
+#[test]
+fn trio_slot() {
+    for product in PRODUCTS.iter().filter(|p| p.trio) {
+        let mut sim = Sim::new(false, true);
+        sim.product = product;
+        let mut m = Mouse(&mut sim);
+        assert_eq!(m.info().unwrap().version, vv4_firmware::VERSION);
+        let now = m.settings();
+        assert_eq!(now.slot, Some(Slot::EMPTY));
+        let with = |slot| Settings { slot: Some(slot), ..now.clone() };
+        let tuned = Slot { flags: flag::SYNC_OFF, deadzone: 3, land_a: 2, land_b: 2, ..trio::STOCK };
+        m.apply(&now, &with(tuned)).unwrap();
+        assert_eq!(m.settings(), with(tuned));
+        for bad in [Slot::STOCK, Slot { fps: 3, ..trio::STOCK }, Slot { land_a: 9, ..trio::STOCK }] {
+            assert!(matches!(m.apply(&with(tuned), &with(bad)), Err((_, Error::Invalid(_)))), "{bad:?}");
+        }
+        m.apply(&with(tuned), &now).unwrap();
+        assert_eq!(m.settings().slot, Some(Slot::EMPTY));
+        assert_eq!((sim.regs[&(6, 0x6B)] & 0x3F, sim.regs[&(13, 0x48)]), (32, 0xFD));
     }
 }
 
@@ -213,15 +240,19 @@ fn clear_slot_rescues() {
 
 #[test]
 fn flash_messages() {
-    use crate::{patch::Package::*, worker::flash_result};
+    use crate::worker::flash_result;
     let (stock, ours) = ([1, 4, 1], vv4_firmware::VERSION);
     let ok = |v: &str| Ok(format!("刷入成功：v{v}"));
-    assert_eq!(flash_result(Custom, stock, ours, true), ok("6.94.20"));
-    assert_eq!(flash_result(Custom, stock, ours, false), ok("6.94.20")); // 版本变了就够了
-    assert_eq!(flash_result(Custom, ours, ours, true), ok("6.94.20"));
-    assert_eq!(flash_result(Rollback, ours, stock, true), ok("1.04.01"));
-    assert_eq!(flash_result(Custom, ours, ours, false), Err("没查到刷入记录，当前是 v6.94.20".into()));
-    assert_eq!(flash_result(Custom, stock, stock, false), Err("没有刷入，仍是 v1.04.01".into()));
+    assert_eq!(flash_result(ours, stock, ours, Some(true)), ok("6.94.20"));
+    assert_eq!(flash_result(ours, stock, ours, Some(false)), ok("6.94.20")); // 版本变了就够了
+    assert_eq!(flash_result(ours, ours, ours, Some(true)), ok("6.94.20"));
+    assert_eq!(flash_result(stock, ours, stock, Some(true)), ok("1.04.01"));
+    assert_eq!(flash_result(ours, ours, ours, Some(false)), Err("没查到刷入记录，当前是 v6.94.20".into()));
+    assert_eq!(flash_result(ours, stock, stock, Some(false)), Err("没有刷入，仍是 v1.04.01".into()));
+    // 另外三款的更新器不写日志：版本没变就只说现在是什么
+    assert_eq!(flash_result(ours, stock, ours, None), ok("6.94.20"));
+    assert_eq!(flash_result(ours, ours, ours, None), Ok("当前固件 v6.94.20".into()));
+    assert_eq!(flash_result(ours, stock, stock, None), Err("没有刷入，仍是 v1.04.01".into()));
 }
 
 #[test]
@@ -284,24 +315,45 @@ struct Emu {
     wired: bool,
     child: std::process::Child,
     out: std::io::BufReader<std::process::ChildStdout>,
+    path: std::path::PathBuf,
 }
 impl Emu {
-    fn new(image: &std::path::Path, wired: bool) -> Self {
-        Self::start("emu.py", &PRODUCTS[0], image, if wired { "wired" } else { "wireless" })
-    }
-    fn start(script: &str, product: &'static Product, image: &std::path::Path, link: &str) -> Self {
+    fn new(product: &'static Product, patched: bool, link: &str) -> Self {
         use std::process::*;
+        let updater = crate::patch::tests::updater(product.firmware);
+        let mut image = product.firmware.extract_image(&updater).unwrap();
+        if patched {
+            image = product.firmware.patch_image(&image).unwrap();
+        }
+        let path = std::env::temp_dir().join(format!("{}-{}-{patched}-{link}.bin", product.firmware.stem, std::process::id()));
+        std::fs::write(&path, image).unwrap();
+        let script = if product.trio { "emu_trio.py" } else { "emu.py" };
         let python = std::env::var("VV4_PYTHON").expect("设置 VV4_PYTHON 为装了 unicorn 的 python");
         let mut child = Command::new(python)
             .args(["-I", &format!(concat!(env!("CARGO_MANIFEST_DIR"), "/../tools/{}"), script)])
-            .arg(image)
+            .arg(&path)
             .args(["--serve", link])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
             .unwrap();
         let out = std::io::BufReader::new(child.stdout.take().unwrap());
-        Emu { product, wired: link == "wired", child, out }
+        Emu { product, wired: link == "wired", child, out, path }
+    }
+    fn ok(&mut self, text: &str) {
+        assert_eq!(self.line(text), "ok", "{text}");
+    }
+    fn peek<const N: usize>(&mut self, at: u32) -> [u8; N] {
+        let hex = self.line(&format!("peek {at:x} {N:x}"));
+        std::array::from_fn(|i| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).unwrap())
+    }
+    fn poke(&mut self, at: u32, val: u8) {
+        self.ok(&format!("poke {at:x} {val:02x}"));
+    }
+    /// (bank, 寄存器) -> 值
+    fn regs(&mut self) -> BTreeMap<(u8, u8), u8> {
+        let all = self.line("regs");
+        all.split(' ').map(|r| u32::from_str_radix(r, 16).unwrap().to_be_bytes()).map(|[_, b, r, v]| ((b, r), v)).collect()
     }
     fn line(&mut self, text: &str) -> String {
         use std::io::{BufRead, Write};
@@ -315,6 +367,7 @@ impl Drop for Emu {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+        let _ = std::fs::remove_file(&self.path);
     }
 }
 impl Link for Emu {
@@ -338,49 +391,195 @@ impl Link for Emu {
     }
 }
 
+/// 另外三款：每种连接、原厂和打过补丁的，设置都能写进去、读回来、重启后还在。
+/// `limits` 是三种连接的 (面板列出的最高回报率, 固件实际接受的)。
+fn trio_end_to_end(product: &'static Product, limits: [(u32, u32); 3]) {
+    let tuned = Slot { flags: flag::SYNC_OFF | flag::SCAN_16K, deadzone: 0, land_a: trio::NO_SMOOTHING, land_b: trio::NO_SMOOTHING, ..trio::STOCK };
+    for (link, (listed, max_rate)) in ["wired", "dongle", "wireless"].into_iter().zip(limits) {
+        for patched in [false, true] {
+            let case = format!("{} {link} {patched}", product.name);
+            let mut emu = Emu::new(product, patched, link);
+            let mut m = Mouse(&mut emu);
+            let info = m.info().unwrap();
+            let version = if patched { vv4_firmware::VERSION } else { product.firmware.stock };
+            assert_eq!((info.version, info.max_rate), (version, listed), "{case}");
+            let now = m.settings();
+            assert_eq!((now.rate, now.sleep_s, now.slot), (Some(1000), Some(300), patched.then_some(Slot::EMPTY)), "{case}");
+            assert_eq!((now.angle.is_some(), now.dynamic.is_some()), (product.tuning, product.tuning), "{case}");
+            assert_eq!(now.dpi.as_ref().unwrap().stages.iter().map(|s| s.x).collect::<Vec<_>>(), [400, 800, 1600, 3200, 6400]);
+            let mut want = changed(&now);
+            want.rate = Some(if max_rate == 1000 { 500 } else { 4000 });
+            want.slot = patched.then_some(tuned);
+            let done = m.apply(&now, &want).unwrap_or_else(|e| panic!("{case}: {e:?}"));
+            assert_eq!(done.len(), 6 + 3 * product.tuning as usize + patched as usize, "{case} {done:?}");
+            assert_eq!(m.settings(), want, "{case}");
+            for (hz, _) in RATES {
+                let now = m.settings();
+                let done = m.apply(&now, &Settings { rate: Some(hz), ..now.clone() });
+                assert_eq!(done.is_ok(), hz <= max_rate, "{case} {hz}: {done:?}");
+            }
+            for lod in [Lod::Symmetric(0), Lod::Symmetric(2), Lod::Asymmetric { lift: 26, land: 25 }, Lod::Asymmetric { lift: 2, land: 1 }, Lod::Symmetric(1)] {
+                let now = m.settings();
+                m.apply(&now, &Settings { lod: Some(lod), ..now.clone() }).unwrap_or_else(|e| panic!("{case} {lod:?}: {e:?}"));
+            }
+            // 正常关机再开机后，除曲线外都还在
+            let before = m.settings();
+            emu.ok("reboot");
+            let mut m = Mouse(&mut emu);
+            let after = m.settings();
+            assert_eq!(after, Settings { curve: after.curve.clone(), ..before }, "{case}");
+            if patched {
+                // 工厂测试命令让位给了载荷，只能回“不支持”；改寄存器的命令三款都没有
+                let mut ask = |class, cmd, args: &[u8]| m.0.exchange(&encode(0x1F, class, cmd, args.len() as u8, args));
+                assert_eq!(ask(0xFE, 0x80, &[0]), Err(Error::Status(5)), "{case}");
+                assert_eq!(ask(0x0B, 0x86, &[1, 0, 0x40, 0]), Err(Error::Status(5)), "{case}");
+                m.apply(&after, &Settings { slot: Some(Slot::EMPTY), ..after.clone() }).unwrap();
+                emu.ok("reboot");
+                assert_eq!(Mouse(&mut emu).settings().slot, Some(Slot::EMPTY), "{case}");
+            }
+        }
+    }
+}
+
+/// 原厂固件里和挂钩有关、能单独拿出来跑的几处
+struct Spots {
+    edits: &'static Edits,
+    select: u32,
+    mode: u32,
+    link: u32,
+    /// 插线时 `link` 是几；无线都是 1
+    plugged: u8,
+    threshold: u32,
+    battery: u32,
+    /// 跑之前先写的内存：没有模拟的中断本来会写它们
+    setup: Option<(u32, u8)>,
+    /// 要跑的代码（分号隔开几段），以及载荷要不要让主循环重配一遍模式
+    runs: &'static [(&'static str, bool)],
+}
+
+/// 挂钩点逐个跑一遍，和原厂比每一个传感器寄存器：没有设置时完全一样，有设置时只差设置的那几项。
+fn trio_hooks(product: &'static Product, s: Spots) {
+    let mut stock = Emu::new(product, false, "wireless");
+    let mut ours = Emu::new(product, true, "wireless");
+    let hook = s.edits.hooks.iter().find(|h| h.to == s.select).unwrap();
+    let select = |e: &mut Emu| match hook.kind {
+        Jump::Pointer => format!("{:x} 0", u32::from_le_bytes(e.peek(hook.at)) & !1),
+        _ => format!("{:x} {:x}", hook.at, hook.at + 4),
+    };
+    let tuned = Slot { flags: flag::SYNC_OFF | flag::SCAN_16K, deadzone: 0x11, land_a: trio::NO_SMOOTHING, land_b: trio::NO_SMOOTHING, ..trio::STOCK };
+    let resting = |slot: Slot| slot.active() && slot.flags & flag::DISABLE_REST == 0;
+    // 进入休息的时间，原厂打开休息模式时一起写。关掉后还留着，原厂睡过一次后也是这样，所以休息关着时不比
+    let regs_of = |e: &mut Emu, slot| {
+        let mut regs = e.regs();
+        regs.retain(|k, _| resting(slot) || !matches!(k, (0, 0x77 | 0x7A..=0x7C)));
+        regs
+    };
+    let expect = |mut regs: BTreeMap<(u8, u8), u8>, slot: Slot| {
+        if resting(slot) {
+            regs.extend((0x77..=0x7C).map(|r| (0, r)).zip([0x28, 1, 0x9C, 1, 0x4F, 5]));
+        }
+        if slot.active() {
+            let old = |k| regs.get(&k).copied().unwrap_or(0);
+            let rest = old((0, 0x40)) & 0x7F | (slot.flags & flag::DISABLE_REST) << 7;
+            let still = old((6, 0x6B)) & 0xC0 | slot.deadzone;
+            let sync = if slot.flags & flag::SYNC_OFF != 0 { 0xFC } else { 0xFD };
+            regs.extend([((0, 0x40), rest), ((6, 0x6B), still), ((13, 0x48), sync)]);
+            if slot.land_a != trio::FOLLOW {
+                regs.extend([((12, 0x4D), 2), ((24, 0x54), 2)]);
+            }
+        }
+        regs
+    };
+    for (lod, slot) in [Lod::Symmetric(1), Lod::Asymmetric { lift: 11, land: 3 }]
+        .into_iter()
+        .flat_map(|lod| [Slot::EMPTY, trio::STOCK, tuned, Slot::EMPTY].map(|slot| (lod, slot)))
+    {
+        for (e, slot) in [(&mut stock, None), (&mut ours, Some(slot))] {
+            let mut m = Mouse(e);
+            let now = m.settings();
+            m.apply(&now, &Settings { lod: Some(lod), slot, ..now.clone() }).unwrap();
+        }
+        for &(run, again) in s.runs {
+            for e in [&mut stock, &mut ours] {
+                if let Some((at, val)) = s.setup {
+                    e.poke(at, val);
+                }
+                e.poke(s.link, s.plugged);
+                e.poke(s.mode, 1);
+                run.split(';').for_each(|r| e.ok(&format!("run {r}")));
+            }
+            assert_eq!(regs_of(&mut ours, slot), expect(regs_of(&mut stock, slot), slot), "{run} {lod:?} {slot:?}");
+            let mode = if again && slot.active() { [0xFF] } else { stock.peek(s.mode) };
+            assert_eq!(ours.peek(s.mode), mode, "{run} {lod:?} {slot:?}");
+        }
+        for (link, battery, dpi) in [(1, 200, 800), (1, 200, 5000), (1, 200, 12000), (1, 1, 800), (s.plugged, 200, 800), (1, 200, 800)] {
+            // 选了“始终最高”，无线又有电时，该和原厂插线时一样
+            let fast = slot.active() && slot.flags & flag::SCAN_16K != 0 && battery == 200;
+            for (e, link) in [(&mut stock, if fast { s.plugged } else { link }), (&mut ours, link)] {
+                for (at, val) in [(s.link, link), (s.battery, battery), (s.threshold, 50), (s.mode, 0xFF)] {
+                    e.poke(at, val);
+                }
+                let run = format!("run {} {dpi:x} {dpi:x}", select(e));
+                e.ok(&run);
+            }
+            let case = format!("{link} {battery} {dpi} {lod:?} {slot:?}");
+            assert_eq!(regs_of(&mut ours, slot), expect(regs_of(&mut stock, slot), slot), "{case}");
+            assert_eq!(ours.peek::<1>(s.mode), stock.peek(s.mode), "{case}");
+            assert_ne!(ours.peek(s.mode), [0xFF], "{case}"); // 否则每一圈都会重配
+        }
+    }
+}
+
 #[test]
-#[ignore = "需要 V3_IMAGE（Viper V3 Pro v1.14.00 的鼠标固件）和 VV4_PYTHON"]
+#[ignore = "需要 UPDATERS 和 VV4_PYTHON"]
 fn viper_v3_pro_firmware() {
-    let image = std::env::var("V3_IMAGE").expect("设置 V3_IMAGE");
-    for link in ["wired", "dongle", "wireless"] {
-        let mut emu = Emu::start("emu_v3.py", &PRODUCTS[1], image.as_ref(), link);
-        let mut m = Mouse(&mut emu);
-        let info = m.info().unwrap();
-        let fast = link == "wireless";
-        assert_eq!((info.version, info.max_rate), ([1, 14, 0], if fast { 8000 } else { 1000 }), "{link}");
-        let now = m.settings();
-        assert_eq!((now.rate, now.sleep_s, now.slot), (Some(1000), Some(300), None));
-        assert_eq!(now.dpi.as_ref().unwrap().stages.iter().map(|s| s.x).collect::<Vec<_>>(), [400, 800, 1600, 3200, 6400]);
-        let mut want = changed(&now);
-        want.rate = Some(if fast { 4000 } else { 500 });
-        assert_eq!(m.apply(&now, &want).unwrap().len(), 9, "{link}");
-        assert_eq!(m.settings(), want, "{link}");
-        for (hz, _) in RATES.into_iter().filter(|r| r.0 <= info.max_rate) {
-            let now = m.settings();
-            m.apply(&now, &Settings { rate: Some(hz), ..now.clone() }).unwrap_or_else(|e| panic!("{link} {hz}: {e:?}"));
-        }
-        for lod in [Lod::Symmetric(0), Lod::Symmetric(2), Lod::Asymmetric { lift: 26, land: 25 }, Lod::Asymmetric { lift: 2, land: 1 }, Lod::Symmetric(1)] {
-            let now = m.settings();
-            m.apply(&now, &Settings { lod: Some(lod), ..now.clone() }).unwrap_or_else(|e| panic!("{link} {lod:?}: {e:?}"));
-        }
-        m.apply(&want, &now).unwrap(); // 能原样改回去
-    }
+    trio_end_to_end(&PRODUCTS[1], [(1000, 1000), (1000, 1000), (8000, 8000)]);
+}
+#[test]
+#[ignore = "需要 UPDATERS 和 VV4_PYTHON"]
+fn deathadder_v4_pro_firmware() {
+    trio_end_to_end(&PRODUCTS[2], [(8000, 8000), (8000, 1000), (8000, 8000)]);
+}
+#[test]
+#[ignore = "需要 UPDATERS 和 VV4_PYTHON"]
+fn deathadder_v3_pro_firmware() {
+    trio_end_to_end(&PRODUCTS[3], [(1000, 1000); 3]);
+}
+#[test]
+#[ignore = "需要 UPDATERS 和 VV4_PYTHON"]
+fn viper_v3_pro_hooks() {
+    use stock::viper_v3_pro::*;
+    trio_hooks(&PRODUCTS[1], Spots {
+        edits: &EDITS, select: SELECT, mode: CURRENT_MODE, link: LINK, plugged: 4, threshold: THRESHOLD, battery: BATTERY, setup: None,
+        // 传感器复位的后半段、高速模式、睡醒、换连接方式。复位的前半段要等定时器中断，没有模拟
+        runs: &[("20020e3c 0", true), ("20021ef2 0", true), ("2002b928 2002b92c", false), ("20025802 0 1", false)],
+    });
+}
+#[test]
+#[ignore = "需要 UPDATERS 和 VV4_PYTHON"]
+fn deathadder_v4_pro_hooks() {
+    use stock::deathadder_v4_pro::*;
+    trio_hooks(&PRODUCTS[2], Spots {
+        edits: &EDITS, select: SELECT, mode: CURRENT_MODE, link: LINK, plugged: 4, threshold: THRESHOLD, battery: BATTERY,
+        setup: Some((READY, 1)),
+        // 传感器复位、高速模式、睡醒、换连接方式
+        runs: &[("e084b08 0", true), ("e083794 0", true), ("e0847f0 0", false), ("e0802e4 0 1", false)],
+    });
+}
+#[test]
+#[ignore = "需要 UPDATERS 和 VV4_PYTHON"]
+fn deathadder_v3_pro_hooks() {
+    use stock::deathadder_v3_pro::*;
+    trio_hooks(&PRODUCTS[3], Spots {
+        edits: &EDITS, select: SELECT, mode: CURRENT_MODE, link: LINK, plugged: 3, threshold: THRESHOLD, battery: BATTERY,
+        setup: Some((0x2000_0025, 0x80)),
+        // 传感器复位、高速模式、睡醒。这款复位时原厂自己会让模式重配，到那时才重放设置
+        runs: &[("20021840 0;2001498a 2001498e 320 320", false), ("2001238a 0", false), ("200227bc 200227c0", false)],
+    });
 }
 
-fn image(name: &str, patched: bool) -> std::path::PathBuf {
-    let updater = std::fs::read(std::env::var("VV4_UPDATER").expect("设置 VV4_UPDATER")).unwrap();
-    let mut img = crate::patch::extract_image(&updater).unwrap();
-    if patched {
-        img = crate::patch::patch_image(&img).unwrap();
-    }
-    let path = std::env::temp_dir().join(format!("vv4-test-{}-{name}.bin", std::process::id()));
-    std::fs::write(&path, img).unwrap();
-    path
-}
-
-fn end_to_end(name: &str, wired: bool, patched: bool) {
-    let path = image(name, patched);
-    let mut emu = Emu::new(&path, wired);
+fn end_to_end(wired: bool, patched: bool) {
+    let mut emu = Emu::new(&PRODUCTS[0], patched, if wired { "wired" } else { "wireless" });
     let mut m = Mouse(&mut emu);
     let info = m.info().unwrap();
     assert_eq!(info.version, if patched { vv4_firmware::VERSION } else { [1, 4, 1] });
@@ -450,28 +649,26 @@ fn end_to_end(name: &str, wired: bool, patched: bool) {
     assert_eq!(emu.line("reboot"), "ok");
     let after = Mouse(&mut emu).settings();
     assert_eq!(after, Settings { curve: after.curve.clone(), ..before });
-    drop(emu);
-    std::fs::remove_file(path).unwrap();
 }
 #[test]
-#[ignore = "需要 VV4_UPDATER 和 VV4_PYTHON"]
+#[ignore = "需要 UPDATERS 和 VV4_PYTHON"]
 fn emulated_custom_wired() {
-    end_to_end("cw", true, true);
+    end_to_end(true, true);
 }
 #[test]
-#[ignore = "需要 VV4_UPDATER 和 VV4_PYTHON"]
+#[ignore = "需要 UPDATERS 和 VV4_PYTHON"]
 fn emulated_custom_wireless() {
-    end_to_end("cl", false, true);
+    end_to_end(false, true);
 }
 #[test]
-#[ignore = "需要 VV4_UPDATER 和 VV4_PYTHON"]
+#[ignore = "需要 UPDATERS 和 VV4_PYTHON"]
 fn emulated_stock_wired() {
-    end_to_end("sw", true, false);
+    end_to_end(true, false);
 }
 #[test]
-#[ignore = "需要 VV4_UPDATER 和 VV4_PYTHON"]
+#[ignore = "需要 UPDATERS 和 VV4_PYTHON"]
 fn emulated_stock_wireless() {
-    end_to_end("sl", false, false);
+    end_to_end(false, false);
 }
 
 #[test]
@@ -485,8 +682,25 @@ fn draft_follows_device_and_imports() {
     assert_eq!(draft.changes(&new).len(), 1);
 
     let file = Settings { angle: Some(3), leds: Some([0; 3]), curve: Some(vec![1.0; 250]), ..Default::default() };
-    draft.import(&file);
+    draft.import(&file, &PRODUCTS[0]);
     assert_eq!((draft.angle, draft.leds, draft.curve.is_some(), draft.rate), (Some(3), None, true, Some(500)));
+
+    // 别款鼠标的传感器设置不导入，其余照常。有的取值在两套设置里都合法，得看文件里的标记
+    let both = Slot { land_a: 2, land_b: 2, ..trio::STOCK };
+    assert!(PRODUCTS[0].takes(&both) && PRODUCTS[1].takes(&both));
+    for (product, slot, trio, ok) in [
+        (0, trio::STOCK, true, false), (1, trio::STOCK, true, true), (1, Slot::STOCK, false, false), (0, Slot::STOCK, false, true),
+        (0, both, true, false), (1, both, true, true), (1, both, false, false), (0, both, false, true),
+    ] {
+        draft.slot = Some(Slot::EMPTY);
+        draft.import(&Settings { slot: Some(slot), sleep_s: Some(77), trio, ..Default::default() }, &PRODUCTS[product]);
+        assert_eq!((draft.slot, draft.sleep_s), (Some(if ok { slot } else { Slot::EMPTY }), Some(77)));
+    }
+
+    // 没有动态灵敏度的那款不收曲线，否则写到那里就停下，排在后面的按键写不进去
+    let mut draft = Settings { buttons: old.buttons, ..Default::default() };
+    draft.import(&file, &PRODUCTS[3]);
+    assert_eq!(draft.curve, None);
 
     assert_eq!([0, 2, 20, 32].map(landing_regs), [(0, 0), (2, 2), (16, 20), (2, 32)]);
 

@@ -3,7 +3,7 @@
 use crate::{art, mouse::*, patch::{Package, version_string}, worker::*};
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel, winit_030::{EventResult, WinitWindowAccessor, winit}};
 use std::{cell::RefCell, path::Path, rc::Rc, result::Result, sync::mpsc::*};
-use vv4_firmware::{Slot, flag};
+use vv4_firmware::{Slot, flag, trio};
 
 slint::include_modules!();
 
@@ -109,7 +109,7 @@ fn choose(app: &Shared, what: Act) {
     let _ = slint::spawn_local(async move {
         let json = |d: rfd::AsyncFileDialog| d.add_filter("设置", &["json"]);
         let file = match what {
-            Act::Export => json(dialog).set_file_name("viper-v4-pro.json").save_file().await,
+            Act::Export => json(dialog).set_file_name(format!("{}.json", app.borrow().product().name.to_lowercase().replace(' ', "-"))).save_file().await,
             Act::Import => json(dialog).pick_file().await,
             _ => dialog.add_filter("官方更新器", &["exe"]).pick_file().await,
         };
@@ -119,7 +119,10 @@ fn choose(app: &Shared, what: Act) {
             (_, None) => {}
             (Act::Export, Some(f)) => a.export(f.path()),
             (Act::Import, Some(f)) => a.import(f.path()),
-            (_, Some(f)) => a.start(Job::UseUpdater(f.path().into())),
+            (_, Some(f)) => {
+                let product = a.product();
+                a.start(Job::UseUpdater(product, f.path().into()));
+            }
         }
         a.sync();
     });
@@ -155,7 +158,7 @@ impl App {
             demo,
             parked: None,
             land: None,
-            updater: updater_path().exists(),
+            updater: updater_path(&PRODUCTS[0]).exists(),
             confirm: None,
         }));
         let a = app.clone();
@@ -198,7 +201,7 @@ impl App {
                     let old = self.link.replace(link);
                     if old.is_some_and(|l| l.0 != link.0) {
                         // 换了一款鼠标，没应用的改动不能带过去
-                        (self.base, self.draft, self.parked) = Default::default();
+                        (self.base, self.draft, self.parked, self.confirm) = Default::default();
                     } else if old != Some(link) {
                         // 有线和无线的回报率分开保存，也不能带到另一种连接上
                         self.draft.rate = self.base.rate;
@@ -206,6 +209,7 @@ impl App {
                     self.draft.follow(&self.base, &s.settings);
                     self.base = s.settings.clone();
                     self.settle();
+                    self.updater = updater_path(link.0).exists();
                 }
                 self.device = state;
                 self.busy = None;
@@ -213,7 +217,7 @@ impl App {
             Msg::Done(m) => {
                 self.message = m;
                 self.busy = None;
-                self.updater = updater_path().exists();
+                self.updater = updater_path(self.product()).exists();
             }
             Msg::Art(edition, layer) => {
                 let Some(ui) = self.ui.upgrade() else { return };
@@ -294,12 +298,12 @@ impl App {
                     }
                 }
             }
-            Act::Download => self.start(Job::DownloadUpdater),
+            Act::Download => self.start(Job::DownloadUpdater(self.product())),
             Act::FlashStock => self.confirm = Some(Package::Rollback),
             Act::FlashCustom => self.confirm = Some(Package::Custom),
             Act::Confirm => {
                 if let Some(package) = confirm {
-                    self.start(Job::Flash(package));
+                    self.start(Job::Flash(self.product(), package));
                 }
             }
             Act::Cancel | Act::Import | Act::Export | Act::Browse => {}
@@ -336,7 +340,7 @@ impl App {
     }
 
     fn export(&mut self, path: &Path) {
-        let text = serde_json::to_string_pretty(&self.draft).unwrap();
+        let text = serde_json::to_string_pretty(&Settings { trio: self.product().trio, ..self.draft.clone() }).unwrap();
         self.message = std::fs::write(path, text).map(|_| "已导出".into()).map_err(|e| format!("导出失败：{e}"));
     }
 
@@ -348,7 +352,7 @@ impl App {
                 Err("导入失败：文件无效".into())
             }
             Ok(file) => {
-                self.draft.import(&file);
+                self.draft.import(&file, self.product());
                 self.settle();
                 Ok("已导入".into())
             }
@@ -362,7 +366,8 @@ impl App {
             return; // 控件变灰后，还握着焦点的那个仍会收到按键
         }
         let before = self.draft.changes(&self.base);
-        let max_dpi = self.product().max_dpi.into();
+        let product = self.product();
+        let (max_dpi, stock) = (product.max_dpi.into(), product.stock_slot());
         let (d, b) = (&mut self.draft, &self.base);
         let (n, on) = (v.round() as i32, v != 0.0);
         let fit = |lo: i32, hi: i32, was: Option<i32>| if was == Some(n) { n } else { n.clamp(lo, hi) };
@@ -419,7 +424,7 @@ impl App {
             Item::Slot => {
                 let Some(s) = &mut d.slot else { return };
                 if on && !s.active() {
-                    *s = self.parked.take().or(b.slot.filter(Slot::active)).unwrap_or(Slot::STOCK);
+                    *s = self.parked.take().or(b.slot.filter(Slot::active)).unwrap_or(stock);
                 } else if !on && s.active() {
                     self.parked = Some(std::mem::replace(s, Slot::EMPTY));
                 }
@@ -427,12 +432,13 @@ impl App {
             Item::Deadzone | Item::Landing | Item::Rest | Item::Downshift | Item::Snap | Item::Scan | Item::Sync => {
                 // 没开自定义设置时直接改也行，从原厂值开始
                 let Some(s) = &mut d.slot else { return };
-                let was = saved_slot(b);
+                let was = saved_slot(b, stock);
                 if !s.active() {
-                    *s = Slot::STOCK;
+                    *s = stock;
                 }
                 match item {
                     Item::Deadzone => s.deadzone = fit(0, 63, Some(was.deadzone.into())) as u8,
+                    Item::Landing if product.trio => (s.land_a, s.land_b) = if on { (trio::FOLLOW, trio::FOLLOW) } else { (trio::NO_SMOOTHING, trio::NO_SMOOTHING) },
                     Item::Landing if n == was.land_b as i32 => (s.land_a, s.land_b) = (was.land_a, was.land_b),
                     Item::Landing => (s.land_a, s.land_b) = landing_regs(n.clamp(0, 32) as u8),
                     Item::Rest => set(&mut s.flags, flag::DISABLE_REST, !on),
@@ -440,8 +446,10 @@ impl App {
                     Item::Snap => set(&mut s.flags, flag::ANGLE_SNAP, on),
                     Item::Sync => set(&mut s.flags, flag::SYNC_OFF, !on),
                     _ => {
-                        s.fps = SCAN[i.min(3)].0;
-                        set(&mut s.flags, flag::SCAN_16K, SCAN[i.min(3)].1);
+                        let scan = scans(product);
+                        let scan = scan[i.min(scan.len() - 1)];
+                        s.fps = scan.0;
+                        set(&mut s.flags, flag::SCAN_16K, scan.1);
                     }
                 }
                 self.unslot();
@@ -485,13 +493,14 @@ impl App {
 
     /// 改来改去又和原厂一样，而鼠标里本来就没有自定义设置，那就不算改过
     fn unslot(&mut self) {
-        if self.draft.slot == Some(Slot::STOCK) && self.base.slot == Some(Slot::EMPTY) {
+        if self.draft.slot == Some(self.product().stock_slot()) && self.base.slot == Some(Slot::EMPTY) {
             self.draft.slot = self.base.slot;
         }
     }
 
     /// 把一项改回鼠标里的值。传感器那几组只改回自己管的部分。
     fn revert(&mut self, item: Item) {
+        let stock = self.product().stock_slot();
         let (d, b) = (&mut self.draft, &self.base);
         match item {
             Item::Rate => d.rate = b.rate,
@@ -508,9 +517,9 @@ impl App {
             Item::Node => d.curve.clone_from(&b.curve),
             Item::Deadzone | Item::Landing | Item::Scan => {
                 let Some(s) = &mut d.slot else { return };
-                let was = saved_slot(b);
+                let was = saved_slot(b, stock);
                 if !s.active() {
-                    *s = Slot::STOCK;
+                    *s = stock;
                 }
                 let bits = match item {
                     Item::Deadzone => {
@@ -546,14 +555,19 @@ impl App {
         s.set_loaded(*b != Settings::default());
         s.set_edition(info.and_then(|i| i.edition).map_or(-1, Into::into));
         let product = self.product();
-        s.set_model(product.name.into());
-        s.set_patch(product.patch);
+        s.set_model(self.link.map_or("", |l| l.0.name).into());
+        s.set_trio(product.trio);
+        s.set_tuning(product.tuning);
         s.set_three_leds(product.leds);
         s.set_max_dpi(product.max_dpi.into());
-        if !product.patch && s.get_page() < 2 {
-            s.set_page(2); // 传感器页和固件页要有补丁才有用
+        s.set_release(product.firmware.release().into());
+        s.set_updater_size(product.firmware.size.into());
+        s.set_stock_version(version_string(product.firmware.stock).into());
+        s.set_patch_version(version_string(vv4_firmware::VERSION).into());
+        if !product.tuning && s.get_page() == 3 {
+            s.set_page(2);
         }
-        let max_rate = info.map_or(8000, |i| i.max_rate);
+        let max_rate = info.map_or(product.max_rate, |i| i.max_rate);
         fill(s.get_rates(), RATES.iter().rev().filter(|r| r.0 <= max_rate).map(|r| r.0.to_string().into()));
         s.set_wired(info.is_some_and(|i| i.wired));
         s.set_charge(info.and_then(|i| i.battery).map_or(-1, Into::into));
@@ -570,7 +584,7 @@ impl App {
         let pending = d.changes(b);
         fill(s.get_edited(), (0..5).map(|page| pending.iter().any(|name| page_of(name) == page)));
         // 传感器算一项写入，但在界面上是好几个设置，逐个数
-        let sensor = slot_parts(b.slot).into_iter().zip(slot_parts(d.slot)).filter(|(old, new)| old != new);
+        let sensor = slot_parts(product, b.slot).into_iter().zip(slot_parts(product, d.slot)).filter(|(old, new)| old != new);
         let sensor: Vec<_> = sensor.map(|(_, new)| new.0.to_owned()).collect();
         let named = pending.iter().flat_map(|&name| match name {
             "传感器" if !sensor.is_empty() => sensor.clone(),
@@ -580,12 +594,12 @@ impl App {
         let named: Vec<_> = named.collect();
         s.set_pending(named.len() as i32);
         s.set_pending_text(named.join("、").into());
-        let ask = |p| match p {
-            Package::Rollback => "刷入原厂固件 v1.04.01？",
-            Package::Custom => "刷入固件补丁 v6.94.20？",
+        let ask = |p| {
+            let kind = if p == Package::Custom { "固件补丁" } else { "原厂固件" };
+            format!("刷入{kind} v{}？", version_string(product.firmware.device_version(p)))
         };
-        s.set_dialog(self.confirm.map_or("", ask).into());
-        s.set_updater(self.updater);
+        s.set_dialog(self.confirm.map_or(String::new(), ask).into());
+        s.set_updater(self.updater && self.link.is_some());
 
         s.set_rate_was(was(&d.rate, &b.rate, |old, _| format!("{old} Hz")));
         s.set_rate(d.rate.and_then(|hz| RATES.iter().rev().position(|r| r.0 == hz)).map_or(-1, |i| i as i32));
@@ -675,9 +689,10 @@ impl App {
         let slot = self.draft.slot;
         s.set_has_slot(slot.is_some());
         let on = slot.is_some_and(|s| s.active());
-        let old = saved_slot(&self.base);
+        let product = self.product();
+        let old = saved_slot(&self.base, product.stock_slot());
         // 关闭时照样列出各项，显示的就是原厂值
-        let now = slot.filter(|_| on).unwrap_or(Slot::STOCK);
+        let now = slot.filter(|_| on).unwrap_or(product.stock_slot());
         s.set_slot(on);
         let has = |s: &Slot, bit: u8| s.flags & bit != 0;
         let flip = |bit, name: &str, invert| (has(&now, bit) != has(&old, bit), format!("{name}{}", on_off(has(&old, bit) != invert)));
@@ -687,17 +702,19 @@ impl App {
             flip(flag::DISABLE_REST, "休息模式", true),
         ]));
         s.set_motion_was(differing([
-            ((now.land_a, now.land_b) != (old.land_a, old.land_b), format!("平滑 {}", old.land_b)),
+            ((now.land_a, now.land_b) != (old.land_a, old.land_b), format!("平滑 {}", landing(product, &old))),
             flip(flag::ANGLE_SNAP, "直线修正", false),
         ]));
         s.set_deadzone(now.deadzone.into());
         s.set_landing(now.land_b.into());
+        s.set_smooth(now.land_a == trio::FOLLOW);
         s.set_rest(!has(&now, flag::DISABLE_REST));
         s.set_downshift(has(&now, flag::DOWNSHIFT));
         s.set_snap(has(&now, flag::ANGLE_SNAP));
-        let scan = |s: &Slot| SCAN.iter().position(|c| (c.0, c.1) == (s.fps, has(s, flag::SCAN_16K)));
+        let scans = scans(product);
+        let scan = |s: &Slot| scans.iter().position(|c| (c.0, c.1) == (s.fps, has(s, flag::SCAN_16K)));
         s.set_scan_was(differing([
-            ((now.fps, has(&now, flag::SCAN_16K)) != (old.fps, has(&old, flag::SCAN_16K)), scan(&old).map_or("其他组合", |i| SCAN[i].2).into()),
+            ((now.fps, has(&now, flag::SCAN_16K)) != (old.fps, has(&old, flag::SCAN_16K)), scan(&old).map_or("其他组合", |i| scans[i].2).into()),
             flip(flag::SYNC_OFF, "帧同步", true),
         ]));
         s.set_scan(scan(&now).map_or(-1, |i| i as i32));
@@ -705,9 +722,9 @@ impl App {
         s.set_scan_other(scan(&now).map_or_else(other, |_| String::new()).into());
         s.set_sync(!has(&now, flag::SYNC_OFF));
 
-        let rows = slot_parts(Some(Slot::STOCK)).into_iter().zip(slot_parts(slot)).filter(|(stock, now)| stock != now);
+        let rows = slot_parts(product, None).into_iter().zip(slot_parts(product, slot)).filter(|(stock, now)| stock != now);
         fill(s.get_compare(), rows.map(|(stock, now)| Compare { name: now.0.into(), stock: stock.1.into(), now: now.1.into() }));
-        let (hz, title, note) = self.scan().map_or(("未读到".into(), "扫描率", String::new()), |(hz, title, note)| (format!("{hz} Hz"), title, note));
+        let (hz, title, note) = self.scan().filter(|_| !product.trio).map_or(("未读到".into(), "扫描率", String::new()), |(hz, title, note)| (format!("{hz} Hz"), title, note));
         s.set_hz(hz.into());
         s.set_hz_title(title.into());
         s.set_hz_note(note.into());
@@ -790,11 +807,13 @@ fn path(curve: &[f32]) -> String {
     curve.iter().enumerate().map(point).collect::<Vec<_>>().join(" ")
 }
 
-const LEDS: [&str; 5] = ["关闭", "连接状态", "电量", "回报率", "低电量提醒"];
+const LEDS: [&str; 5] = ["关闭", "电量", "连接质量", "回报率", "DPI 档位"];
 const KEYS: [&str; EDITABLE_BUTTONS] = ["左键", "右键", "滚轮按下", "侧键（后）", "侧键（前）", "底部 DPI 键"];
 const MODES: [&str; 4] = ["经典", "自然", "跳跃", "自定义曲线"];
 /// fps 档、是否 16K、名字；顺序同界面
 const SCAN: [(u8, bool, &str); 4] = [(0, false, "跟随回报率"), (2, false, "至少 4000"), (3, false, "固定 8000"), (4, true, "固定 16000")];
+/// 另外三款：始终最高就是无线时也用插线时的模式
+const TRIO_SCAN: [(u8, bool, &str); 2] = [(0, false, "跟随回报率"), (0, true, "始终最高")];
 /// 只有原厂低电量模式（Mode E）会把 b6:57 设成这个值
 const LOW_POWER: u8 = 0x0D;
 
@@ -808,19 +827,26 @@ fn page_of(name: &str) -> usize {
     }
 }
 /// 鼠标里正在用的传感器设置
-fn saved_slot(base: &Settings) -> Slot {
-    base.slot.filter(Slot::active).unwrap_or(Slot::STOCK)
+fn saved_slot(base: &Settings, stock: Slot) -> Slot {
+    base.slot.filter(Slot::active).unwrap_or(stock)
+}
+fn scans(p: &Product) -> &'static [(u8, bool, &'static str)] {
+    if p.trio { &TRIO_SCAN } else { &SCAN }
+}
+fn landing(p: &Product, s: &Slot) -> String {
+    if p.trio { on_off(s.land_a == trio::FOLLOW).into() } else { s.land_b.to_string() }
 }
 /// 传感器设置拆成一项一项的名字和值；没有自定义设置时就是原厂值
-fn slot_parts(slot: Option<Slot>) -> [(&'static str, String); 7] {
-    let s = slot.filter(Slot::active).unwrap_or(Slot::STOCK);
+fn slot_parts(p: &Product, slot: Option<Slot>) -> [(&'static str, String); 7] {
+    let s = slot.filter(Slot::active).unwrap_or(p.stock_slot());
     let has = |bit| s.flags & bit != 0;
-    let scan = SCAN.iter().find(|c| (c.0, c.1) == (s.fps, has(flag::SCAN_16K))).map_or("其他组合", |c| c.2);
+    let scan = scans(p).iter().find(|c| (c.0, c.1) == (s.fps, has(flag::SCAN_16K))).map_or("其他组合", |c| c.2);
+    // 这款没有的项目永远是“关”，不会被当成改动
     [
         ("静止死区", s.deadzone.to_string()),
         ("静止时降低 CPI", on_off(has(flag::DOWNSHIFT)).into()),
         ("休息模式", on_off(!has(flag::DISABLE_REST)).into()),
-        ("落地平滑", s.land_b.to_string()),
+        ("落地平滑", landing(p, &s)),
         ("直线修正", on_off(has(flag::ANGLE_SNAP)).into()),
         ("扫描率", scan.into()),
         ("帧同步", on_off(!has(flag::SYNC_OFF)).into()),
@@ -977,7 +1003,11 @@ mod tests {
     use std::time::Duration;
 
     fn state(wired: bool) -> Msg {
+        state_of(&PRODUCTS[0], wired)
+    }
+    fn state_of(product: &'static Product, wired: bool) -> Msg {
         let mut sim = Sim::new(wired, true);
+        sim.product = product;
         let mut m = Mouse(&mut sim);
         Msg::State(Ok(Box::new(State { info: m.info().unwrap(), settings: m.settings(), sensor: None })))
     }
@@ -1208,7 +1238,7 @@ mod tests {
         assert!(t.sent.try_recv().is_err() && t.app.borrow().confirm.is_none());
         flash();
         t.click(BUTTON, "继续刷入");
-        assert!(matches!(t.sent.try_recv(), Ok(Job::Flash(Package::Rollback))));
+        assert!(matches!(t.sent.try_recv(), Ok(Job::Flash(_, Package::Rollback))));
         t.app.borrow_mut().act(Act::Refresh, 0); // 正在处理时不再发新任务
         assert!(t.sent.try_recv().is_err());
     }
@@ -1247,6 +1277,51 @@ mod tests {
         assert_eq!(mode_diff((8000, true), (1000, true)), "8000 Hz");
         assert_eq!(mode_diff((8000, false), (8000, true)), "帧同步关");
         assert_eq!(mode_diff((8000, false), (1000, true)), "8000 Hz，帧同步关");
+    }
+
+    /// 另外三款：没有的设置不出现，值是这几款自己的；刷机前要说明没在真鼠标上试过
+    #[test]
+    fn trio_pages() {
+        let t = Desk::new();
+        let has = |label: &str| ElementHandle::find_by_accessible_label(&t.ui, label).next().is_some();
+        // 还不知道是哪一款时，不能下载更新器
+        t.app.borrow_mut().link = None;
+        t.receive(Msg::State(Err(NOT_FOUND.into())));
+        t.page(1);
+        t.click(BUTTON, "从官网下载");
+        assert!(t.sent.try_recv().is_err());
+        for product in PRODUCTS.iter().filter(|p| p.trio) {
+            let risk = "未经真机测试，风险自负";
+            t.page(3);
+            t.receive(state_of(product, true));
+            assert_eq!(t.ui.global::<S>().get_page(), if product.tuning { 3 } else { 2 });
+            t.page(2);
+            assert_eq!(has("旋转角度"), product.tuning);
+            t.page(0);
+            assert!(!has("直线修正") && !has("静止时降低 CPI"));
+            let slot = || t.draft().slot.unwrap();
+            t.type_over("静止死区", "20");
+            t.click(AccessibleRole::Switch, "落地平滑"); // 原厂是开
+            t.click(AccessibleRole::RadioButton, "始终最高");
+            t.click(AccessibleRole::Switch, "帧同步");
+            let want = Slot { flags: trio::STOCK.flags | flag::SCAN_16K | flag::SYNC_OFF, deadzone: 20, land_a: 2, land_b: 2, ..trio::STOCK };
+            assert!(slot() == want && product.takes(&want));
+            assert_eq!(t.ui.global::<S>().get_pending(), 4);
+            t.click(BUTTON, "移动时改回鼠标里的值");
+            t.click(BUTTON, "扫描率改回鼠标里的值");
+            t.click(BUTTON, "静止时改回鼠标里的值");
+            assert!(t.edited().is_empty());
+
+            t.app.borrow_mut().updater = true;
+            t.page(1);
+            t.app.borrow().sync();
+            t.tick();
+            t.click(BUTTON, "刷入补丁…");
+            assert!(has(risk));
+            t.click(BUTTON, "继续刷入");
+            assert!(matches!(t.sent.try_recv(), Ok(Job::Flash(p, Package::Custom)) if p == product));
+            t.receive(Msg::Done(Ok(String::new())));
+        }
     }
 
     /// 界面上的鼠标跟着真鼠标的外观走，断开或读不到就不画

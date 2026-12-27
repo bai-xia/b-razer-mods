@@ -22,7 +22,8 @@ export struct KeyInfo {
 export global S {
     in-out property <int> page;         // 0 传感器 1 固件 2 性能 3 动态灵敏度 4 按键
     in property <string> model;
-    in property <bool> patch: true;     // 这款有固件补丁
+    in property <bool> trio;            // Viper V4 Pro 以外的三款：能调的传感器设置少一些，补丁没在真鼠标上试过
+    in property <bool> tuning: true;    // 有旋转角度和动态灵敏度
     in property <bool> three-leds: true;
     in property <int> max-dpi: 50000;
     in property <[string]> rates;
@@ -84,6 +85,8 @@ export global S {
     in property <string> scan-was;
     in property <int> deadzone;
     in property <int> landing;
+    in property <bool> smooth;          // 另外三款的落地平滑只有开和关
+    out property <string> landing-tip: trio && tuning ? "DPI 超过 4000 时，抬起再放下后的平滑" : "抬起再放下后，开头一段的平滑";
     in property <bool> rest;
     in property <bool> downshift;
     in property <bool> snap;
@@ -116,6 +119,10 @@ export global S {
     in property <[Choice]> led-choices;
 
     in property <bool> updater;
+    in property <string> release;       // 官方更新器的版本
+    in property <string> updater-size;
+    in property <string> stock-version;
+    in property <string> patch-version;
 
     callback set(item: Item, index: int, value: float);
     callback act(act: Act, index: int);
@@ -233,7 +240,7 @@ component Rail inherits Rectangle {
             VerticalLayout {
                 alignment: center;
                 spacing: 4px;
-                Text { text: S.model; font-size: 16px; font-weight: 700; color: T.text; }
+                if S.model != "": Text { text: S.model; font-size: 16px; font-weight: 700; color: T.text; }
                 HorizontalLayout {
                     alignment: start;
                     spacing: 6px;
@@ -254,11 +261,11 @@ component Rail inherits Rectangle {
             padding-top: 10px;
             spacing: 2px;
             accessible-role: tab-list;
-            if S.patch: Nav { page: 0; text: "传感器"; icon: @image-url("icon/sensor.svg"); }
-            if S.patch: Nav { page: 1; text: "固件"; icon: @image-url("icon/chip.svg"); }
-            if S.patch: Rectangle { height: 17px; Rectangle { height: 1px; background: T.line; } }
+            Nav { page: 0; text: "传感器"; icon: @image-url("icon/sensor.svg"); }
+            Nav { page: 1; text: "固件"; icon: @image-url("icon/chip.svg"); }
+            Rectangle { height: 17px; Rectangle { height: 1px; background: T.line; } }
             Nav { page: 2; text: "性能"; icon: @image-url("icon/perf.svg"); }
-            Nav { page: 3; text: "动态灵敏度"; icon: @image-url("icon/curve.svg"); }
+            if S.tuning: Nav { page: 3; text: "动态灵敏度"; icon: @image-url("icon/curve.svg"); }
             Nav { page: 4; text: "按键"; icon: @image-url("icon/keys.svg"); }
         }
         Rectangle { vertical-stretch: 1; }
@@ -474,7 +481,7 @@ component Performance inherits Scroll {
                         Dial { label: "落下时恢复追踪"; lo: 1; hi: 26; limit: S.land-top; value: S.land; changed(v) => { S.set(Item.land, 0, v); } }
                     }
                 }
-                if S.lod == 3: HorizontalLayout {
+                if S.lod == 3 && !S.trio: HorizontalLayout {
                     spacing: 16px;
                     Hint { text: "每次开机后要点一次"; vertical-alignment: center; horizontal-stretch: 1; }
                     VerticalLayout { alignment: center; Button { text: "重新生效"; enabled: S.ready && S.lod-saved; clicked => { S.act(Act.reapply, 0); } } }
@@ -484,7 +491,7 @@ component Performance inherits Scroll {
         Card {
             width: ((root.width - 2 * T.gutter(root.width)) * 0.34).clamp(272px, 340px);
             gap: 18px;
-            Group {
+            if S.tuning: Group {
                 title: "旋转角度";
                 tip: "修正横移时光标走斜";
                 was: S.angle-was;
@@ -492,7 +499,7 @@ component Performance inherits Scroll {
                 revert => { S.revert(Item.angle); }
                 if S.has-angle: Dial { label: "旋转角度"; lo: -44; hi: 44; from: 0; unit: "°"; value: S.angle; changed(v) => { S.set(Item.angle, 0, v); } }
             }
-            Rule { }
+            if S.tuning: Rule { }
             Line {
                 strong: true;
                 title: "自动休眠";
@@ -545,13 +552,14 @@ component Closeup inherits Rectangle {
 component Readout inherits Card {
     gap: 14px;
     if S.edition >= 0: Closeup { }
-    VerticalLayout {
+    if S.trio && S.compare.length == 0: Hint { text: "和原厂一样"; }
+    if !S.trio: VerticalLayout {
         spacing: 2px;
         Text { text: S.hz-title; color: T.dim; font-size: 12px; }
         Text { text: S.hz; color: T.text; font-size: 28px; font-weight: 700; font-family: T.digits; }
         if S.hz-note != "": Hint { text: S.hz-note; }
     }
-    if S.compare.length > 0: Rule { }
+    if S.compare.length > 0 && !S.trio: Rule { }
     if S.compare.length > 0: VerticalLayout {
         Hint { height: 24px; text: "和原厂不同"; }
         for c in S.compare: HorizontalLayout {
@@ -586,9 +594,9 @@ component Sensor inherits Scroll {
                         label-width: 190px;
                         title: "静止死区";
                         tip: "停住后要移动多少才有反应";
-                        Dial { label: "静止死区"; lo: 0; hi: 63; from: 40; stock: 40; value: S.deadzone; changed(v) => { S.set(Item.deadzone, 0, v); } }
+                        Dial { label: "静止死区"; lo: 0; hi: 63; from: self.stock; stock: S.trio ? 32 : 40; value: S.deadzone; changed(v) => { S.set(Item.deadzone, 0, v); } }
                     }
-                    Line {
+                    if !S.trio: Line {
                         title: "静止时降低 CPI";
                         tip: "鼠标不动时，传感器临时降低精度";
                         Switch { label: "静止时降低 CPI"; on: S.downshift; enabled: S.ready; changed(v) => { S.set(Item.downshift, 0, v ? 1 : 0); } }
@@ -606,12 +614,13 @@ component Sensor inherits Scroll {
                     was: S.motion-was;
                     revert => { S.revert(Item.landing); }
                     Line {
-                        label-width: 190px;
+                        label-width: S.trio ? 0 : 190px;
                         title: "落地平滑";
-                        tip: "抬起再放下后，开头一段的平滑";
-                        Dial { label: "落地平滑"; lo: 0; hi: 32; from: 32; stock: 32; value: S.landing; changed(v) => { S.set(Item.landing, 0, v); } }
+                        tip: S.landing-tip;
+                        if S.trio: Switch { label: "落地平滑"; on: S.smooth; enabled: S.ready; changed(v) => { S.set(Item.landing, 0, v ? 1 : 0); } }
+                        if !S.trio: Dial { label: "落地平滑"; lo: 0; hi: 32; from: 32; stock: 32; value: S.landing; changed(v) => { S.set(Item.landing, 0, v); } }
                     }
-                    Line {
+                    if !S.trio: Line {
                         title: "直线修正";
                         tip: "把接近水平或竖直的移动拉直";
                         Switch { label: "直线修正"; on: S.snap; enabled: S.ready; changed(v) => { S.set(Item.snap, 0, v ? 1 : 0); } }
@@ -620,11 +629,11 @@ component Sensor inherits Scroll {
             }
             Card {
                 Group {
-                    title: "扫描率（Hz）";
-                    tip: "传感器每秒采样的次数，越高越耗电";
+                    title: S.trio ? "扫描率" : "扫描率（Hz）";
+                    tip: S.trio ? "传感器每秒采样的次数，越高越耗电。插线时本来就是最高，低电量时不生效" : "传感器每秒采样的次数，越高越耗电";
                     was: S.scan-was;
                     revert => { S.revert(Item.scan); }
-                    Segments { label: "扫描率"; items: ["跟随回报率", "至少 4000", "固定 8000", "固定 16000"]; current: S.scan; enabled: S.ready; picked(i) => { S.set(Item.scan, i, 0); } }
+                    Segments { label: "扫描率"; items: S.trio ? ["跟随回报率", "始终最高"] : ["跟随回报率", "至少 4000", "固定 8000", "固定 16000"]; current: S.scan; enabled: S.ready; picked(i) => { S.set(Item.scan, i, 0); } }
                     if S.scan-other != "": Hint { text: S.scan-other; }
                     Line {
                         title: "帧同步";
@@ -654,7 +663,14 @@ component Offer inherits Scroll {
             horizontal-stretch: 1;
             Text { text: "打补丁后能多调的设置"; font-size: 16px; font-weight: 700; color: T.text; }
             VerticalLayout {
-                for row[i] in [
+                for row[i] in S.trio ? [
+                    { name: "", hint: "", stock: "原厂", ours: "补丁" },
+                    { name: "静止死区", hint: "停住后要移动多少才有反应", stock: "32", ours: "0 到 63" },
+                    { name: "休息模式", hint: "鼠标不动时减少采样，省电", stock: "关", ours: "可开" },
+                    { name: "落地平滑", hint: S.landing-tip, stock: "开", ours: "可关" },
+                    { name: "扫描率", hint: "传感器每秒采样的次数", stock: "跟随回报率", ours: "可始终最高" },
+                    { name: "帧同步", hint: "让传感器采样和回报对齐", stock: "开", ours: "可关" },
+                ] : [
                     { name: "", hint: "", stock: "原厂", ours: "补丁" },
                     { name: "静止死区", hint: "停住后要移动多少才有反应", stock: "40", ours: "0 到 63" },
                     { name: "静止时降低 CPI", hint: "鼠标不动时，传感器临时降低精度", stock: "开", ours: "可关" },
@@ -1075,34 +1091,34 @@ component Firmware inherits Scroll {
             gap: 18px;
             Step {
                 number: 1;
-                name: "准备官方更新器";
-                hint: S.updater ? "校验通过" : "版本 v1.04.01_r1，约 7.5 MB";
-                done: S.updater;
-                HorizontalLayout {
-                    alignment: start;
-                    spacing: 10px;
-                    if !S.updater: Button { kind: primary; text: "从官网下载"; enabled: S.idle; clicked => { S.act(Act.download, 0); } }
-                    Button { text: S.updater ? "更换…" : "选择文件…"; enabled: S.idle; clicked => { S.act(Act.browse, 0); } }
-                }
-            }
-            Rule { }
-            Step {
-                number: 2;
                 name: "用数据线连接鼠标";
                 hint: "退出 Razer Synapse，拔掉接收器";
                 done: plugged;
             }
             Rule { }
             Step {
+                number: 2;
+                name: "准备官方更新器";
+                hint: S.model == "" ? "先连接鼠标" : S.updater ? "校验通过" : "版本 \{S.release}，约 \{S.updater-size}";
+                done: S.updater;
+                HorizontalLayout {
+                    alignment: start;
+                    spacing: 10px;
+                    if !S.updater: Button { kind: primary; text: "从官网下载"; enabled: S.idle && S.model != ""; clicked => { S.act(Act.download, 0); } }
+                    Button { text: S.updater ? "更换…" : "选择文件…"; enabled: S.idle && S.model != ""; clicked => { S.act(Act.browse, 0); } }
+                }
+            }
+            Rule { }
+            Step {
                 number: 3;
                 name: "刷入固件";
-                hint: "选择右边的“仅当接收器缺失时”";
+                hint: S.model == "" ? "" : S.trio ? "选择右边只有“鼠标”的那一项" : "选择右边的“仅当接收器缺失时”";
                 Line {
-                    title: "原厂固件 v1.04.01";
+                    title: S.model == "" ? "原厂固件" : "原厂固件 v\{S.stock-version}";
                     stock := Button { width: 104px; text: "刷入原厂…"; enabled: can; clicked => { second = false; S.act(Act.flash-stock, 0); } }
                 }
                 Line {
-                    title: "固件补丁 v6.94.20";
+                    title: "固件补丁 v\{S.patch-version}";
                     custom := Button { width: 104px; kind: S.custom ? Kind.normal : Kind.primary; text: "刷入补丁…"; enabled: can; clicked => { second = true; S.act(Act.flash-custom, 0); } }
                 }
             }
@@ -1266,6 +1282,7 @@ export component Main inherits Window {
                     padding: 24px;
                     spacing: 12px;
                     Text { text: S.dialog; font-size: 18px; font-weight: 700; color: T.text; wrap: word-wrap; }
+                    if S.trio: Text { text: "未经真机测试，风险自负"; color: T.text; wrap: word-wrap; }
                     HorizontalLayout {
                         padding-top: 8px;
                         spacing: 10px;

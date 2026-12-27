@@ -12,13 +12,13 @@ mod worker;
 use std::{fs, path::Path, process::ExitCode};
 
 const HELP: &str = "\
-b-razer-mods：雷蛇鼠标的固件补丁，以及官方调不了的设置，支持 Viper V4 Pro；Viper V3 Pro 只能调设置
+b-razer-mods：雷蛇鼠标的固件补丁，以及官方调不了的设置，支持 Viper V4 Pro、Viper V3 Pro、DeathAdder V4 Pro、DeathAdder V3 Pro
 
   b-razer-mods                               打开图形界面
   b-razer-mods demo [stock]                  用模拟鼠标打开图形界面（加 stock 则模拟原厂固件）
   b-razer-mods status                        显示鼠标状态与全部设置（JSON）
   b-razer-mods build <官方更新器.exe> <目录>  只生成补丁包和回滚包，不刷机
-  b-razer-mods image <官方更新器.exe> <文件>  导出打过补丁的固件镜像，供 tools/emu.py 离机验证";
+  b-razer-mods image <官方更新器.exe> <文件>  导出打过补丁的固件镜像，供 tools 里的模拟器离机验证";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -73,16 +73,19 @@ fn cli(args: &[&str]) -> Result<String, String> {
         }
         ["build", updater, dir] => {
             let updater = read(updater)?;
+            let fw = patch::identify(&updater)?;
             let mut out = vec![];
             for pkg in [patch::Package::Custom, patch::Package::Rollback] {
-                let path = Path::new(dir).join(pkg.file_name());
-                write(&path, &pkg.build(&updater)?)?;
+                let path = Path::new(dir).join(fw.file_name(pkg));
+                write(&path, &fw.build(pkg, &updater)?)?;
                 out.push(path.display().to_string());
             }
             Ok(out.join("\n"))
         }
         ["image", updater, out] => {
-            let image = patch::patch_image(&patch::extract_image(&read(updater)?)?)?;
+            let updater = read(updater)?;
+            let fw = patch::identify(&updater)?;
+            let image = fw.patch_image(&fw.extract_image(&updater)?)?;
             write(Path::new(out), &image)?;
             Ok(format!("{out}：{} 字节", image.len()))
         }

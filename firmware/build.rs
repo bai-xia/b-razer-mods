@@ -1,31 +1,95 @@
-include!("src/stock.rs");
+#[path = "src/stock/mod.rs"]
+mod stock;
+use stock::*;
+
+/// 载荷用到的原厂函数和落点，交给链接器
+fn link(bin: &str, at: u32, room: u32, functions: &[(&str, u32)]) {
+    let arg = |a: String| println!("cargo:rustc-link-arg-bin={bin}={a}");
+    arg(format!("-T{}/payload.ld", std::env::var("CARGO_MANIFEST_DIR").unwrap()));
+    arg("--oformat=binary".into());
+    arg(format!("--defsym=PAYLOAD_ADDR={at:#x}"));
+    arg(format!("--defsym=PAYLOAD_MAX={room:#x}"));
+    for (name, addr) in functions {
+        arg(format!("--defsym={name}={:#x}", addr | 1));
+    }
+}
 
 fn main() {
     println!("cargo:rerun-if-changed=payload.ld");
-    println!("cargo:rerun-if-changed=src/stock.rs");
+    println!("cargo:rerun-if-changed=src/stock");
     if std::env::var("CARGO_CFG_TARGET_OS").unwrap() != "none" {
         return;
     }
-    let dir = std::env::var("CARGO_MANIFEST_DIR").unwrap();
-    println!("cargo:rustc-link-arg-bins=-T{dir}/payload.ld");
-    println!("cargo:rustc-link-arg-bins=--oformat=binary");
-    for (name, addr) in [
-        ("sensor_write", SENSOR_WRITE | 1),
-        ("sensor_read", SENSOR_READ | 1),
-        ("sensor_wake", SENSOR_WAKE | 1),
-        ("sensor_sleep", SENSOR_SLEEP | 1),
-        ("sched_lock", SCHED_LOCK | 1),
-        ("sched_unlock", SCHED_UNLOCK | 1),
-        ("sem_give", SEM_GIVE | 1),
-        ("flash_save", FLASH_SAVE | 1),
-        ("flash_flush", FLASH_FLUSH | 1),
-        ("stock_mode_a", MODE_ENTRY[0] | 1),
-        ("stock_mode_b", MODE_ENTRY[1] | 1),
-        ("stock_mode_c", MODE_ENTRY[2] | 1),
-        ("stock_mode_d", MODE_ENTRY[3] | 1),
-        ("PAYLOAD_ADDR", PAYLOAD_ADDR),
-        ("PAYLOAD_MAX", PAYLOAD_MAX),
-    ] {
-        println!("cargo:rustc-link-arg-bins=--defsym={name}={addr:#x}");
+    {
+        use viper_v4_pro::*;
+        link("viper-v4-pro", PAYLOAD_ADDR, PAYLOAD_MAX, &[
+            ("sensor_write", SENSOR_WRITE),
+            ("sensor_read", SENSOR_READ),
+            ("sensor_wake", SENSOR_WAKE),
+            ("sensor_sleep", SENSOR_SLEEP),
+            ("sched_lock", SCHED_LOCK),
+            ("sched_unlock", SCHED_UNLOCK),
+            ("sem_give", SEM_GIVE),
+            ("flash_save", FLASH_SAVE),
+            ("flash_flush", FLASH_FLUSH),
+            ("stock_mode_a", MODE_ENTRY[0]),
+            ("stock_mode_b", MODE_ENTRY[1]),
+            ("stock_mode_c", MODE_ENTRY[2]),
+            ("stock_mode_d", MODE_ENTRY[3]),
+        ]);
+    }
+    {
+        use viper_v3_pro::*;
+        link("viper-v3-pro", EDITS.payload, EDITS.room, &[
+            ("sensor_write", SENSOR_WRITE),
+            ("sensor_read", SENSOR_READ),
+            ("stock_command", COMMAND),
+            ("finish_a", FINISH[0]),
+            ("finish_b", FINISH[1]),
+            ("stock_wake", WAKE),
+            ("stock_motion_sync", MOTION_SYNC),
+            ("stock_select", SELECT),
+            ("fast_mode_0", FAST_MODE[0]),
+            ("fast_mode_1", FAST_MODE[1]),
+            ("fast_mode_2", FAST_MODE[2]),
+            ("save_mark", SAVE_MARK),
+            ("save_now", SAVE_NOW),
+            ("stock_rest", REST),
+        ]);
+    }
+    {
+        use deathadder_v3_pro::*;
+        link("deathadder-v3-pro", EDITS.payload, EDITS.room, &[
+            ("sensor_write", SENSOR_WRITE),
+            ("sensor_read", SENSOR_READ),
+            ("stock_command", COMMAND),
+            ("finish_a", FINISH),
+            ("stock_wake", WAKE),
+            ("stock_select", SELECT),
+            ("fast_mode_0", FAST_MODE[0]),
+            ("fast_mode_1", FAST_MODE[1]),
+            ("save_mark", SAVE_MARK),
+            ("save_now", SAVE_NOW),
+            ("stock_rest", REST),
+        ]);
+    }
+    {
+        use deathadder_v4_pro::*;
+        link("deathadder-v4-pro", EDITS.payload, EDITS.room, &[
+            ("sensor_write", SENSOR_WRITE),
+            ("sensor_read", SENSOR_READ),
+            ("mutex_lock", MUTEX_LOCK),
+            ("mutex_unlock", MUTEX_UNLOCK),
+            ("stock_command", COMMAND),
+            ("finish_a", FINISH[0]),
+            ("finish_b", FINISH[1]),
+            ("stock_select", SELECT),
+            ("fast_mode_0", FAST_MODE[0]),
+            ("fast_mode_1", FAST_MODE[1]),
+            ("fast_mode_2", FAST_MODE[2]),
+            ("save_mark", SAVE_MARK),
+            ("save_now", SAVE_NOW),
+            ("stock_rest", REST),
+        ]);
     }
 }

@@ -9,6 +9,21 @@ publish.workspace = true
 name = "vv4_firmware"
 
 [[bin]]
-name = "vv4-payload"
-path = "src/main.rs"
+name = "viper-v4-pro"
+path = "src/payload/viper_v4_pro.rs"
+test = false
+
+[[bin]]
+name = "viper-v3-pro"
+path = "src/payload/viper_v3_pro.rs"
+test = false
+
+[[bin]]
+name = "deathadder-v4-pro"
+path = "src/payload/deathadder_v4_pro.rs"
+test = false
+
+[[bin]]
+name = "deathadder-v3-pro"
+path = "src/payload/deathadder_v3_pro.rs"
 test = false

@@ -8,7 +8,7 @@ fn main() {
     let target = out.join("payload");
     let ok = Command::new(env::var("CARGO").unwrap())
         .current_dir("..")
-        .args(["build", "-p", "vv4-firmware", "--bin", "vv4-payload"])
+        .args(["build", "-p", "vv4-firmware", "--bins"])
         .args(["--profile", "payload", "--target", "thumbv7m-none-eabi", "--target-dir"])
         .arg(&target)
         .env_remove("CARGO_ENCODED_RUSTFLAGS")
@@ -17,7 +17,9 @@ fn main() {
         .status()
         .expect("无法启动 cargo");
     assert!(ok.success(), "固件载荷编译失败；缺目标时执行 rustup target add thumbv7m-none-eabi");
-    std::fs::copy(target.join("thumbv7m-none-eabi/payload/vv4-payload"), out.join("payload.bin")).unwrap();
+    for name in ["viper-v4-pro", "viper-v3-pro", "deathadder-v4-pro", "deathadder-v3-pro"] {
+        std::fs::copy(target.join("thumbv7m-none-eabi/payload").join(name), out.join(name).with_extension("bin")).unwrap();
+    }
     // 测试按名字找控件要用调试信息，发布版不带
     let ui = slint_build::CompilerConfiguration::new().with_debug_info(env::var("PROFILE").unwrap() == "debug");
     slint_build::compile_with_config("ui/app.slint", ui).unwrap();

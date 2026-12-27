@@ -1,7 +1,7 @@
 //! 模拟鼠标：没有硬件时用于界面演示和协议测试。0B:86 直接跑真正的固件逻辑。
 use crate::mouse::*;
 use std::collections::HashMap;
-use vv4_firmware::{Device, Request, Sensor, Slot, apply, dispatch, handle, sync};
+use vv4_firmware::{Device, Request, Sensor, Slot, apply, dispatch, handle, sync, trio};
 
 pub struct Sim {
     pub product: &'static Product,
@@ -65,6 +65,10 @@ impl Sim {
 
     /// 相当于重启鼠标：传感器按回报率重新进入原厂模式，再重放一遍自定义设置
     pub fn restart(&mut self) {
+        if self.product.trio {
+            trio::replay(self);
+            return;
+        }
         let slot = self.hook.unwrap_or(Slot::EMPTY);
         let asked = match self.rate {
             _ if self.wired => 0,
@@ -79,7 +83,7 @@ impl Sim {
     }
 
     fn old_rate(&self) -> bool {
-        self.wired && self.product != &PRODUCTS[0]
+        self.product.max_rate == 1000 || self.wired && self.product.wired == 0x00C0
     }
 
     fn run(&mut self, q: &Report) -> std::result::Result<Args, u8> {
@@ -100,7 +104,7 @@ impl Sim {
         match (class, cmd) {
             (0x00, 0xB8) => a[0] = !self.off as u8,
             (0x00, 0x86) => a[..3].fill(0), // 黑色款
-            (0x00, 0x87) => a[..3].copy_from_slice(if self.hook.is_some() { &vv4_firmware::VERSION } else { &[1, 4, 1] }),
+            (0x00, 0x87) => a[..3].copy_from_slice(if self.hook.is_some() { &vv4_firmware::VERSION } else { &self.product.firmware.stock }),
             (0x00, 0x93) => a[..4].copy_from_slice(&[1, 4, 1, 0]),
             (0x00, 0xC0 | 0x40) if self.old_rate() => return Err(5),
             (0x00, 0x85 | 0x05) if !self.old_rate() => return Err(5),
@@ -130,9 +134,11 @@ impl Sim {
             (0x0B, 0x03) => {}
             (0x0B, 0x8B) => a[2..4].copy_from_slice(&self.lod[..2]),
             (0x0B, 0x0B) => self.lod[..2].copy_from_slice(&a[2..4]),
+            (0x0B, 0x85) if self.product.wired == 0x00B6 => a[2..6].copy_from_slice(&[4, 0, self.lod[2], self.lod[3]]),
             (0x0B, 0x85) => a[3..5].copy_from_slice(&self.lod[2..]),
             (0x0B, 0x05) if self.lod[0] != 4 => return Err(3),
             (0x0B, 0x05) => self.lod[2..].copy_from_slice(&a[2..4]),
+            (0x0B, 0x10..=0x14 | 0x90..=0x94) if !self.product.tuning => return Err(3),
             (0x0B, 0x90) => a[1] = self.dynamic[0],
             (0x0B, 0x10) => {
                 self.dynamic[0] = a[1];
@@ -160,6 +166,7 @@ impl Sim {
                     self.curve.0 += n;
                 }
             }
+            (0x0B, 0x86) if self.hook.is_some() && self.product.trio => trio::handle(q[6], &mut a, self).map_err(|s| s as u8)?,
             (0x0B, 0x86) if self.hook.is_some() => {
                 handle(Request { cmd, len: q[6], args: &mut a }, self).map_err(|s| s as u8)?;
             }
@@ -197,6 +204,30 @@ impl Sensor for Sim {
     }
     fn read(&mut self, reg: u8) -> Option<u8> {
         Some(self.regs.get(&(self.bank, reg)).copied().unwrap_or(0))
+    }
+}
+impl trio::Board for Sim {
+    fn guard<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
+        f(self)
+    }
+    fn write(&mut self, reg: u8, val: u8) -> bool {
+        Sensor::write(self, reg, val)
+    }
+    fn read(&mut self, reg: u8) -> u8 {
+        Sensor::read(self, reg).unwrap()
+    }
+    fn load(&self) -> Slot {
+        self.hook.unwrap_or(Slot::EMPTY)
+    }
+    fn store(&mut self, slot: Slot) -> bool {
+        self.hook = Some(slot);
+        true
+    }
+    fn reenter(&mut self) {
+        self.restart();
+    }
+    fn rest(&mut self) {
+        *self.regs.entry((0, 0x40)).or_default() &= 0x7F;
     }
 }
 impl Device for Sim {
