@@ -1,6 +1,6 @@
 //! 界面的控制层。界面本身在 ui/ 里，只负责显示和上报操作；草稿都在这里改。
 //! 按“应用”才写鼠标，重新写入传感器、清除自定义设置和刷机会立即执行。
-use crate::{mouse::*, patch::{Package, version_string}, worker::*};
+use crate::{art, mouse::*, patch::{Package, version_string}, worker::*};
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel, winit_030::{EventResult, WinitWindowAccessor, winit}};
 use std::{cell::RefCell, path::Path, rc::Rc, result::Result, sync::mpsc::*};
 use vv4_firmware::{Slot, flag};
@@ -129,6 +129,7 @@ impl App {
     fn attach(ui: &Main, jobs: Sender<Job>, events: Receiver<Msg>, demo: Option<bool>) -> Shared {
         let s = ui.global::<S>();
         s.set_model(NAME.into());
+        s.on_shrink(|im, w, h| art::shrink(&im, w as u32, h as u32).unwrap_or(im));
         s.set_compare(list());
         s.set_edited(list());
         s.set_dialog(list());

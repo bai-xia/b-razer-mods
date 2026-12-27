@@ -174,6 +174,7 @@ GREEN = Paint(np.array([.002, 1, .002]), COOL * 0, (.109, (.253, (.10, -.22, .97
 PURPLE = Paint(np.array([1.9, .62, 2.15]), COOL * 0, (.0078, *pair(.24, (.31, -.31, .90), 80), (.880, (0, -.60, .80), 78.6), (.021, (0, .03, 1), 14.6)), .06)
 GOLD = Paint(lin('CDA768'), lin('FFE9BE'))
 SILVER = Paint(COOL, COOL * 0, (.082, *pair(1.585, (.33, -.32, .89), 72), (.379, (0, -.49, .87), 32.5), *pair(.173, (.55, .05, .83), 15.5)), .03)
+RESIN = Paint(lin('B3B1AF'), COOL * .3)  # 银色款的侧键是没喷漆的灰塑料
 SATIN = Paint(lin('C4C5C8'), COOL)      # 银色漆翻过来看：上面那组灯照不到底面，换普通打光
 INK = Paint(np.array([.86, 1, 1.32]), COOL * 0, (.004, *pair(.034, (.90, -.20, .40), 10), (.021, (0, -.30, .95), 20)), .03)     # 碳纤维款上的塑料件，黑里带蓝
 
@@ -197,7 +198,7 @@ FINISHES = {
     'green': Finish(GREEN, BLACK, BLACK, ('021A04', .95)),
     'faker': Finish(WHITE, GOLD, WHITE, wheel=(14, GOLD.color * 1.6)),
     'purple': Finish(PURPLE, BLACK, BLACK, ('0B0510', .95)),
-    'pixel': Finish(SILVER, SILVER, BLACK, wheel=(6, COOL)),
+    'pixel': Finish(SILVER, RESIN, BLACK, wheel=(6, COOL)),
 }
 
 # ---- 俯视图 ----
@@ -221,9 +222,19 @@ CROWN = PchipInterpolator([-14, 0, 6, 15.6, 32.6, 49.7, 60.7, 69, 83.7, 100.7, 1
 # 另一套曲面起伏，和各款的 lights 一起对着实物照片拟合，只用来打光；黑白两款用上面那套
 CREST = CubicSpline([-14, 4, 18, 34, 50, 62, 76, 92, 108, 120, 132], [-6.43, -1.46, 3.05, 8.15, 12.29, 14.98, 17.23, 18.24, 17.75, 15.05, 8.5], bc_type='natural')
 SENSOR = 62.2
-SIDE = [  # 俯视图左侧露出的两个侧键，前一个在先；最后一个数是圆角
-    [(483, 388, 1), (475, 388, 7), (468, 402, 12), (468.3, 460, 60), (469.4, 509, 6), (473, 515.5, 3), (483.5, 515.5, 2), (483.5, 460, 60)],
-    [(483.5, 535, 1), (473, 534.5, 5), (467.3, 547, 10), (465.4, 600, 80), (465.6, 646, 14), (486, 670.5, 3), (487.5, 668, 2), (485, 600, 80)],
+SIDE = [  # 俯视图左侧露出的两个侧键，前一个在先，照实物照片量的；最后一个数是圆角
+    [(478.5, 386.5, 1), (469.7, 399.6, 12), (468.1, 419.3, 40), (469.8, 450, 60), (470, 511, 1.5), (475.8, 512.5, 1), (485.5, 515.5, 1), (485.5, 486.6, 80),
+     (484, 451, 80), (481.9, 425.5, 80), (480, 387.4, .5)],
+    [(486.5, 539.5, 1), (475.8, 539.9, 1), (468.7, 542.8, 1.5), (468.1, 568, 60), (466.8, 613.9, 80), (466.4, 633.9, 40), (468.4, 648.7, 20), (473.2, 658.3, 20),
+     (481.4, 668.6, 10), (485, 671, 1), (488.5, 669.8, 1), (487.5, 598.3, 90)],
+]
+RIDGE = [  # 侧键外侧斜面和顶面之间的棱
+    [(478.5, 387), (471.5, 400), (473.4, 415.6), (475.3, 446), (475.8, 516)],
+    [(476.5, 539), (477.3, 590), (477.5, 640), (479, 661), (484, 672)],
+]
+NOTCH = [  # 侧键前后两端露出的缝
+    [(478.7, 381.5), (481, 388), (475.6, 388)], [(476, 511), (487, 514), (487, 517), (485.5, 519.3), (476, 519.3)],
+    [(477, 541), (477, 535.3), (485.7, 535.3), (487.5, 537.5), (487.5, 541)], [(478, 667), (487, 676), (489.8, 673.5), (489.5, 668)],
 ]
 SNAKES = [  # 尾部的标志，按照片描的中心线
     [(140, 262), (165, 250), (180, 280), (215, 295), (243, 315), (268, 296), (298, 300), (308, 330), (300, 362), (318, 376), (350, 355), (378, 290),
@@ -304,7 +315,7 @@ def top(name, out):
     gap = distance_transform_edt(~buttons) / K
     hull = body & (gap > (.42 if f.cloth else np.interp(y, (50, 60), (.42, .30)))) & ~((np.abs(x) < 4.9) & (y < 60))    # 中缝和滚轮槽里没有机身
     d = depth(hull)
-    n = v.normal(z - bevel(d, .45) * ((gap < 2) & (not f.cloth)))
+    n = v.normal(z - bevel(d, .45) * ((gap < 2) & (not f.cloth)), .3 if fitted else .12)
     if f.cloth:                                # 主键外侧的窄条往下弯，中间有一道顺着缝走的亮线
         side = .28 + .15 * np.abs(gap - np.interp(y, (12, 50), (2.5, .9)))
         n[..., 0] += (np.sign(x) * side * n[..., 2] - n[..., 0]) * np.clip((60 - y) / 14, 0, 1)
@@ -315,10 +326,24 @@ def top(name, out):
     if f.cloth:                                # 缝的外沿有一道细亮边
         light += .06 * np.exp(-((gap - .65) / .14) ** 2)[..., None] * f.body.color
     v.put(hull, light)
-    for s in sides:                            # 侧键，和机身之间留一条缝
-        v.put((distance_transform_edt(~s) / K < .26) & body, dark)
-        zz = 1.5 * np.sqrt(np.clip(depth(s) / 1.2, 0, 1)) + .55 * x
-        v.put(s, shell(v.normal(zz, .5 if f.side.lights else .12), f.side) * .96)
+    tinted = f.body is not BLACK and not f.cloth
+    if tinted:                                 # 主键外面的缝：里面也是同色的塑料，只是落在阴影里
+        v.put(body & ~buttons & ~hull & ((np.abs(x) > 6) | (y > 58)), light * .24)
+    # 侧键：外侧是斜面，顶面往机身那边斜下去，中间一道亮棱。和机身之间的缝大半被挡住，只剩一条细暗线，两端各露出一点
+    for pts in NOTCH:
+        v.put(v.mask([p2(*p) for p in pts]) & body, dark + light * .13 * np.clip((-28.9 - x) / .5, 0, 1)[..., None])
+    for s, ridge, low in zip(sides, RIDGE, (.7, .84)):
+        off = distance_transform_edt(~s) / K
+        d = depth(s)
+        cx, cy = np.array([p2(*p) for p in ridge]).T
+        e = x - np.interp(y, cy, cx)               # 到棱的距离，外侧是负的
+        inner = np.clip(e / .12 + .5, 0, 1)
+        v.rgb *= (1 + ((.12 * np.exp(-((off - .5) / .2) ** 2) - .68 * np.exp(-(off / .2) ** 2)) * body))[..., None]
+        tone = (low + (1.1 - low) * np.clip(1 + e / .8, 0, 1)) * (1 - .4 * np.exp(-(d / .17) ** 2))
+        tone += (.72 * (1 - .45 * np.exp(-(d / .2) ** 2)) - tone) * inner + .34 * np.exp(-((e + .1) / .15) ** 2)
+        if f.side is BLACK:                        # 黑的反差小，要拉开一点才看得出棱
+            tone **= 1.6
+        v.put(s, shell(np.broadcast_to(np.float32([0, 0, 1]), (*x.shape, 3)), f.side) * tone[..., None])
     for m in (left, right):
         d = depth(m)
         n = v.normal(flat - bevel(d, .08 if fitted else .55))
@@ -327,6 +352,8 @@ def top(name, out):
         if f.cloth:                            # 主键外沿往下弯，缝看着更宽
             shade *= np.clip((distance_transform_edt(~hull) / K - .6) / .25, 0, 1)
         v.put(m, skin(n) * shade[..., None])
+    if tinted:                                 # 中缝也一样，离滚轮远一点更照得到光
+        v.put(((np.abs(x) < 1) & ~buttons & (y < 60)) * np.clip((y - 36) / 5, 0, 1), light * .42)
     # 滚轮槽
     v.put(slot & ~buttons, lin('050506'))
     if f.cloth:
@@ -373,7 +400,7 @@ FLAT = [(28.3, 6), (28.1, 14.5), (27.8, 22), (27.2, 32), (26.3, 45), (26.0, 53),
 def under(name, out):
     f = FINISHES[name]
     if f.body is SILVER:
-        f = f._replace(body=SATIN, side=SATIN)
+        f = f._replace(body=SATIN)
     v = View(-32.5, 32.5, 0, 127.1)
     x, y = v.x, v.y
     black = f.base is BLACK

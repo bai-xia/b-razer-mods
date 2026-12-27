@@ -94,6 +94,14 @@ impl Art {
     }
 }
 
+/// 缩小时每个像素都算进去，细线才不会断。不用缩小的返回 None。
+pub fn shrink(im: &slint::Image, w: u32, h: u32) -> Option<slint::Image> {
+    let im = im.to_rgba8_premultiplied().filter(|im| w > 0 && h > 0 && w < im.width())?;
+    let im = image::RgbaImage::from_raw(im.width(), im.height(), im.as_bytes().to_vec())?;
+    let small = imageops::resize(&im, w, h, imageops::Triangle);
+    Some(slint::Image::from_rgba8_premultiplied(Layer::clone_from_slice(small.as_raw(), w, h)))
+}
+
 /// 有多像金色：白色和银色的红蓝差不多，金色红比蓝多得多。中间过渡得快，发糊的边也就收紧了。
 fn gold([r, _, b]: [u8; 3]) -> f32 {
     let t = ((f32::from(r) - f32::from(b) - 30.0) / 40.0).clamp(0.0, 1.0);
