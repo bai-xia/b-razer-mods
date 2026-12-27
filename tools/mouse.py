@@ -270,7 +270,7 @@ def mirror(p):
 def plate(grow=0.):
     """右边主键的轮廓；`grow` 往外扩出接缝"""
     g = grow
-    q = [(733 / 1, 80, 3), (898.5, 137.5, 2.5), (901.5, 230, 60), (901.5, 330, 90), (897, 430, 90), (892, 525, 30), (700, 525, 2), (700, 341, 1.5), (733, 341, 13)]
+    q = [(733 / 1, 80, 3), (898.5, 137.5, 2.5), (901.5, 230, 60), (901.5, 330, 90), (897, 430, 90), (892, 525, 30), (699.1, 525, .3), (699.1, 341, 1.5), (733, 341, 13)]
     pts = np.array([(*p2(x, y), r / MM) for x, y, r in q])
     poly = rounded(pts)
     if g:
@@ -312,10 +312,11 @@ def top(name, out):
 
     v.put(solid, dark)
     # 机身，主键外面露出一条缝
-    gap = distance_transform_edt(~buttons) / K
-    hull = body & (gap > (.42 if f.cloth else np.interp(y, (50, 60), (.42, .30)))) & ~((np.abs(x) < 4.9) & (y < 60))    # 中缝和滚轮槽里没有机身
+    covers = buttons | ((np.abs(x) < 1) & (y > 36) & (y < p2(0, 525)[1] + .03))      # 中缝填上再量，两条缝才交成干净的丁字
+    gap = distance_transform_edt(~covers) / K
+    hull = body & (gap > .42) & ~((np.abs(x) < 4.9) & (y < 60))    # 中缝和滚轮槽里没有机身
     d = depth(hull)
-    n = v.normal(z - bevel(d, .45) * ((gap < 2) & (not f.cloth)), .3 if fitted else .12)
+    n = v.normal(z - bevel(d, .45) * (gap < 2) * (0 if f.cloth else .4 if fitted else 1), .3 if fitted else .12)
     if f.cloth:                                # 主键外侧的窄条往下弯，中间有一道顺着缝走的亮线
         side = .28 + .15 * np.abs(gap - np.interp(y, (12, 50), (2.5, .9)))
         n[..., 0] += (np.sign(x) * side * n[..., 2] - n[..., 0]) * np.clip((60 - y) / 14, 0, 1)
@@ -326,9 +327,6 @@ def top(name, out):
     if f.cloth:                                # 缝的外沿有一道细亮边
         light += .06 * np.exp(-((gap - .65) / .14) ** 2)[..., None] * f.body.color
     v.put(hull, light)
-    tinted = f.body is not BLACK and not f.cloth
-    if tinted:                                 # 主键外面的缝：里面也是同色的塑料，只是落在阴影里
-        v.put(body & ~buttons & ~hull & ((np.abs(x) > 6) | (y > 58)), light * .24)
     # 侧键：外侧是斜面，顶面往机身那边斜下去，中间一道亮棱。和机身之间的缝大半被挡住，只剩一条细暗线，两端各露出一点
     for pts in NOTCH:
         v.put(v.mask([p2(*p) for p in pts]) & body, dark + light * .13 * np.clip((-28.9 - x) / .5, 0, 1)[..., None])
@@ -346,14 +344,17 @@ def top(name, out):
         v.put(s, shell(np.broadcast_to(np.float32([0, 0, 1]), (*x.shape, 3)), f.side) * tone[..., None])
     for m in (left, right):
         d = depth(m)
-        n = v.normal(flat - bevel(d, .08 if fitted else .55))
+        n = v.normal(flat - bevel(d, .08 if fitted else .55), .3 if fitted else .12)
         near = np.exp(-np.clip(np.abs(x) - 4.8, 0, 9) / 2.2) * np.clip((y - 8) / 14, 0, 1) * np.clip((40 - y) / 6, 0, 1)
         shade = 1 - .13 * near
         if f.cloth:                            # 主键外沿往下弯，缝看着更宽
             shade *= np.clip((distance_transform_edt(~hull) / K - .6) / .25, 0, 1)
         v.put(m, skin(n) * shade[..., None])
-    if tinted:                                 # 中缝也一样，离滚轮远一点更照得到光
-        v.put(((np.abs(x) < 1) & ~buttons & (y < 60)) * np.clip((y - 36) / 5, 0, 1), light * .42)
+    if f.body is not BLACK and not f.cloth:    # 缝里面也是同色的塑料，只是落在阴影里：取旁边按键的颜色压暗，越靠后越暗。喷漆的几款里面没喷，更暗
+        near = gaussian_filter(buttons.astype(np.float32), 1.2 * K)[..., None]
+        tint = gaussian_filter(v.rgb * buttons[..., None], (1.2 * K, 1.2 * K, 0)) / np.maximum(near, 1e-3) * (.45 if fitted else 1)
+        v.put(body & ~buttons & ~hull & ((np.abs(x) > 6) | (y > 58)), tint * (.36 - .35 * np.clip(gap, 0, .42))[..., None])
+        v.put(((np.abs(x) < 1) & ~buttons & (y < 60)) * np.clip((y - 36) / 5, 0, 1), tint * .285)
     # 滚轮槽
     v.put(slot & ~buttons, lin('050506'))
     if f.cloth:
