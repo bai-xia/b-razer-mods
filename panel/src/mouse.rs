@@ -258,6 +258,14 @@ macro_rules! each_field {
 impl Settings {
     /// 设备重新读取后更新草稿：用户没改过的项、以及现在读不到的项跟随设备，改过的保留。
     pub fn follow(&mut self, old: &Settings, new: &Settings) {
+        // 改了档位的 DPI 还没应用，又在鼠标上换了档：改动留着，选中的档跟着鼠标走
+        if let (Some(d), Some(o), Some(n)) = (&mut self.dpi, &old.dpi, &new.dpi)
+            && (d.active, d.stages.len()) == (o.active, o.stages.len())
+            && n.active < d.stages.len()
+            && d != o
+        {
+            d.active = n.active;
+        }
         macro_rules! go {
             ($f:ident, $name:literal, $volatile:literal) => {
                 if self.$f == old.$f || self.$f.is_none() || (new.$f.is_none() && !$volatile) {
@@ -266,6 +274,17 @@ impl Settings {
             };
         }
         each_field!(go);
+    }
+    /// 有没有 `before` 里有、这次却没读到的项
+    pub fn lacks(&self, before: &Settings) -> bool {
+        let mut lacks = false;
+        macro_rules! go {
+            ($f:ident, $name:literal, $volatile:literal) => {
+                lacks |= !$volatile && self.$f.is_none() && before.$f.is_some();
+            };
+        }
+        each_field!(go);
+        lacks
     }
     /// 导入配置：只取文件里有、当前鼠标也读得到的项。
     pub fn import(&mut self, file: &Settings, product: &Product) {
@@ -578,6 +597,9 @@ impl Mouse<'_> {
         // DeathAdder V3 Pro 多回一个 4：[0, 4, 4, 0, 抬起, 落下]，其余三款是 [0, 4, _, 抬起, 落下]
         let at = if self.0.product().wired == 0x00B6 { 4 } else { 3 };
         let (lift, land) = (a[at], a[at + 1]);
+        if (lift, land) == (0, 0) {
+            return Ok(Lod::Asymmetric { lift: 13, land: 12 }); // 从没设过，官方面板也这样显示
+        }
         if lift > 25 || land >= lift {
             return Err(Error::Mismatch("抬起高度"));
         }

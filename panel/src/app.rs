@@ -9,6 +9,9 @@ slint::include_modules!();
 
 type Shared = Rc<RefCell<App>>;
 
+/// 任务已经交给后台，还没轮到它
+const QUEUED: &str = "处理中…";
+
 struct App {
     ui: slint::Weak<Main>,
     jobs: Sender<Job>,
@@ -190,7 +193,7 @@ impl App {
     }
 
     fn start(&mut self, job: Job) {
-        self.busy = Some("处理中…");
+        self.busy = Some(QUEUED);
         let _ = self.jobs.send(job);
     }
 
@@ -208,13 +211,19 @@ impl App {
                         // 有线和无线的回报率分开保存，也不能带到另一种连接上
                         self.draft.rate = self.base.rate;
                     }
+                    let (lod, land) = (self.draft.lod, self.land);
                     self.draft.follow(&self.base, &s.settings);
                     self.base = s.settings.clone();
                     self.settle();
+                    if self.draft.lod == lod {
+                        self.land = land;
+                    }
                     self.updater = has_updater(link.0);
                 }
                 self.device = state;
-                self.busy = None;
+                if self.busy != Some(QUEUED) {
+                    self.busy = None; // 还有任务在排队的话，等它的 Done
+                }
             }
             Msg::Done(m) => {
                 self.message = m;
@@ -245,7 +254,7 @@ impl App {
 
     /// 正在做的事很快就完，期间可以继续改草稿：读完后 follow 会留住这些改动
     fn brief(&self) -> bool {
-        self.busy.is_none_or(|b| ["处理中…", "正在读取…", "正在写入…"].contains(&b))
+        self.busy.is_none_or(|b| [QUEUED, "正在读取…", "正在写入…"].contains(&b))
     }
 
     fn act(&mut self, what: Act, i: usize) {
@@ -1399,6 +1408,7 @@ mod tests {
         assert!(matches!(t.sent.try_recv(), Ok(Job::Demo(Some(true)))));
         assert!(app().base == Settings::default() && app().draft == Settings::default());
         t.receive(state(true));
+        t.receive(Msg::Done(Ok(String::new())));
         assert!(t.edited().is_empty());
         app().draft.sleep_s = Some(800);
         app().act(Act::DemoOff, 0);

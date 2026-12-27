@@ -16,6 +16,57 @@ fn report_vectors() {
 }
 
 #[test]
+fn unset_lift_height() {
+    let mut sim = Sim::new(false, true);
+    for (cmd, args) in [(0x0B, [0, 4, 4, 0]), (0x05, [0, 4, 0, 0])] {
+        sim.exchange(&encode(0x1F, 0x0B, cmd, 4, &args)).unwrap();
+    }
+    assert_eq!(Mouse(&mut sim).settings().lod, Some(Lod::Asymmetric { lift: 13, land: 12 }));
+}
+
+/// 第 `left` 条命令没有应答，其余正常
+struct Flaky(Sim, usize);
+impl Link for Flaky {
+    fn product(&self) -> &'static Product {
+        self.0.product
+    }
+    fn wired(&self) -> bool {
+        self.0.wired()
+    }
+    fn exchange(&mut self, req: &Report) -> Result<Args> {
+        self.1 = self.1.wrapping_sub(1);
+        if self.1 == 0 { Err(Error::Timeout) } else { self.0.exchange(req) }
+    }
+}
+
+#[test]
+fn dropped_reply_keeps_edits() {
+    let full = Mouse(&mut Sim::new(false, true)).settings();
+    let last = (&PRODUCTS[0], false, full.clone());
+    std::thread::scope(|s| {
+        for n in 1..70 {
+            let (full, last) = (&full, &last);
+            s.spawn(move || {
+                if let Ok(state) = crate::worker::read(&mut Flaky(Sim::new(false, true), n), Some(last)) {
+                    assert!(!state.settings.lacks(full), "第 {n} 条");
+                }
+            });
+        }
+    });
+}
+
+#[test]
+fn stage_follows_mouse() {
+    let old = Mouse(&mut Sim::new(false, true)).settings();
+    let (mut draft, mut new) = (old.clone(), old.clone());
+    draft.dpi.as_mut().unwrap().stages[3].x = 3000;
+    new.dpi.as_mut().unwrap().active = 3;
+    draft.follow(&old, &new);
+    let dpi = draft.dpi.unwrap();
+    assert_eq!((dpi.active, dpi.stages[3].x), (3, 3000));
+}
+
+#[test]
 fn stale_reply_is_rejected() {
     let q = encode(0x1F, 0x0B, 0x86, 4, &[2, 24, 0x41, 0]);
     let mut r = encode(0x1F, 0x0B, 0x86, 4, &[0xAA, 24, 0x40, 0x41]);

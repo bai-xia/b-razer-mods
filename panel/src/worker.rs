@@ -1,10 +1,12 @@
 //! 后台线程：独占 HID，界面只通过消息与它交互。刷机也在这里等待，因此刷机期间不会有任何 HID 读写。
 use crate::{art, hid, mouse::*, patch::{self, Firmware}, sim::Sim};
-use std::{fs, path::{Path, PathBuf}, process::Command, sync::{Arc, atomic::{AtomicU8, Ordering::Relaxed}, mpsc::*}, thread::sleep, time::Duration};
+use std::{fs, path::{Path, PathBuf}, process::Command, sync::{Arc, atomic::{AtomicBool, AtomicU8, Ordering::Relaxed}, mpsc::*}, thread::sleep, time::Duration};
 
 pub enum Job {
     /// 接收器发来通知：鼠标连上或断开了
     Link,
+    /// 接收器发来通知：在鼠标上换了 DPI 或回报率
+    Changed,
     Refresh,
     /// 换成模拟鼠标（Some(是否已打补丁)），或换回真鼠标
     Demo(Option<bool>),
@@ -55,6 +57,8 @@ pub fn updater_path(firmware: &Firmware) -> PathBuf {
 
 struct Worker {
     port: Option<Port>,
+    /// 上次读到的设置，以及是哪只鼠标、哪种连接的
+    last: Option<(&'static Product, bool, Settings)>,
     /// 设置已写入，但传感器要等鼠标重启才会照做；这里是重启前读到的寄存器
     stale: Option<[u8; 5]>,
     events: Sender<Msg>,
@@ -62,20 +66,49 @@ struct Worker {
     wake: Arc<dyn Fn() + Send + Sync>,
     /// 最近一次去取图案的外观编号，0 是还没取过；没取到也不再试，等下次启动
     art: Arc<AtomicU8>,
+    /// 已经有一个 `Job::Changed` 在排队。连按几下只读一次
+    changed: Arc<AtomicBool>,
 }
 
 /// `demo`：Some(是否已打补丁) 时用模拟鼠标。
 pub fn spawn(demo: Option<bool>, wake: impl Fn() + Send + Sync + 'static) -> (Sender<Job>, Receiver<Msg>) {
     let (jobs, inbox) = channel();
     let (events, outbox) = channel();
-    let link = jobs.clone();
-    std::thread::spawn(move || hid::listen(|| _ = link.send(Job::Link)));
-    std::thread::spawn(move || Worker { port: simulated(demo), stale: None, events, wake: Arc::new(wake), art: Arc::default() }.run(inbox));
+    let changed = Arc::new(AtomicBool::new(false));
+    let (notify, queued) = (jobs.clone(), changed.clone());
+    std::thread::spawn(move || {
+        hid::listen(|what| {
+            _ = match what {
+                hid::Heard::Link => notify.send(Job::Link),
+                hid::Heard::Changed if queued.swap(true, Relaxed) => Ok(()),
+                hid::Heard::Changed => notify.send(Job::Changed),
+            }
+        })
+    });
+    std::thread::spawn(move || Worker { port: simulated(demo), last: None, stale: None, events, wake: Arc::new(wake), art: Arc::default(), changed }.run(inbox));
     (jobs, outbox)
 }
 
 fn simulated(demo: Option<bool>) -> Option<Port> {
     demo.map(|hooked| Port::Sim(Box::new(Sim::new(false, hooked))))
+}
+
+/// 读取全部状态。读到一半无线断一下，会有几项没读到，界面会以为鼠标没有这些项，把没应用的改动也扔掉。
+/// 所以比上次少了就再读，最多三遍。
+pub fn read(link: &mut dyn Link, last: Option<&(&'static Product, bool, Settings)>) -> Result<Box<State>> {
+    let before = last.filter(|l| (l.0, l.1) == (link.product(), link.wired()));
+    let mut m = Mouse(link);
+    let mut settings = m.settings();
+    for _ in 0..2 {
+        if before.is_none_or(|b| !settings.lacks(&b.2)) {
+            break;
+        }
+        sleep(Duration::from_millis(300));
+        settings = m.settings();
+    }
+    let sensor = settings.slot.and_then(|_| m.sensor_mode().ok());
+    // 最后再问一次：读到一半断开的话，这里会失败，不会把没读到的项当成新设置
+    Ok(Box::new(State { info: m.info()?, settings, sensor }))
 }
 
 impl Worker {
@@ -90,6 +123,13 @@ impl Worker {
         loop {
             match jobs.recv_timeout(Duration::from_secs(2)) {
                 Err(RecvTimeoutError::Disconnected) => return,
+                Ok(Job::Changed) => {
+                    sleep(Duration::from_millis(400)); // 等连按结束，换回报率时无线也会断一下
+                    self.changed.store(false, Relaxed);
+                    if matches!(self.port, Some(Port::Hid(_))) {
+                        self.refresh();
+                    }
+                }
                 Ok(Job::Link) | Err(RecvTimeoutError::Timeout) if matches!(self.port, Some(Port::Sim(_))) => {}
                 Ok(job) if !matches!(job, Job::Link) => self.job(job),
                 heard => {
@@ -134,13 +174,12 @@ impl Worker {
                 if let Port::Sim(s) = p {
                     s.restart(); // 模拟鼠标没有电源开关，每次读之前都当作刚重启过
                 }
-                let mut m = Mouse(p.link());
-                let settings = m.settings();
-                let sensor = settings.slot.and_then(|_| m.sensor_mode().ok());
-                // 最后再问一次：读到一半断开的话，这里会失败，不会把没读到的项当成新设置
-                m.info().map_err(|e| e.to_string()).map(|info| Box::new(State { info, settings, sensor }))
+                read(p.link(), self.last.as_ref()).map_err(|e| e.to_string())
             }
         };
+        if let Ok(s) = &state {
+            self.last = Some((s.info.product, s.info.wired, s.settings.clone()));
+        }
         if state.is_err() && !matches!(self.port, Some(Port::Sim(_))) {
             self.port = None;
         }
@@ -173,7 +212,7 @@ impl Worker {
     fn job(&mut self, job: Job) {
         let text = |e: Error| e.to_string();
         let result = match job {
-            Job::Link => return, // 在 run 里处理
+            Job::Link | Job::Changed => return, // 在 run 里处理
             Job::Refresh => {
                 self.send(Msg::Busy("正在读取…"));
                 Ok(String::new()) // 有没有读到，标题栏会显示
@@ -207,11 +246,14 @@ impl Worker {
             }
             Job::UseUpdater(firmware, path) => use_updater(firmware, &path).map(|_| "更新器校验通过".into()),
             Job::Flash(product, pkg) => {
-                self.send(Msg::Busy("等待更新器关闭…"));
+                self.send(Msg::Busy("刷完后直接关掉更新器"));
                 match (&self.port, product.firmware) {
                     (Some(Port::Sim(_)), _) => Err("演示模式不能刷机".into()),
                     (_, None) => Err("没有这款鼠标的固件".into()),
-                    (_, Some(f)) => flash(product, f, pkg).and_then(|(before, logged)| verify_flash(product, f, pkg, before, logged)),
+                    (_, Some(f)) => flash(product, f, pkg).and_then(|(before, logged)| {
+                        self.send(Msg::Busy("正在核对…"));
+                        verify_flash(product, f, pkg, before, logged)
+                    }),
                 }
             }
         };
@@ -329,9 +371,13 @@ fn verify_flash(product: &Product, firmware: &Firmware, pkg: patch::Package, bef
             return flash_result(firmware.device_version(pkg), before, i.version, logged);
         }
     }
-    // 另外三款里有两款刷到一半会停在刷机模式，面板认不出来，但更新器能接着刷
+    // 另外三款刷到一半可能停在刷机模式，面板认不出来，但更新器能接着刷。DeathAdder V4 Pro 的更新器要在鼠标页等着它插上
     let exe = data_dir().join(firmware.file_name(pkg));
-    Err(if product.trio { format!("鼠标未连接。没刷完的话，插着线再运行一次 {}", exe.display()) } else { "鼠标未连接".into() })
+    Err(match product.wired {
+        0x00BE => format!("鼠标未连接。没刷完的话，拔掉线运行 {}，关掉面板，到鼠标那一页再插上", exe.display()),
+        _ if product.trio => format!("鼠标未连接。没刷完的话，插着线再运行一次 {}", exe.display()),
+        _ => "鼠标未连接".into(),
+    })
 }
 
 /// 重刷同一个版本时，刷入前后的版本号一样，只能看更新器的日志；`logged` 是 None 就是日志里看不出来。

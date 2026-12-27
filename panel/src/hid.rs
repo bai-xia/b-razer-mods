@@ -108,22 +108,34 @@ impl Hid {
     }
 }
 
-/// 接收器发来的通知：5 号报告的 9 号事件是鼠标连上或断开
-fn is_link_event(r: &[u8]) -> bool {
-    r.starts_with(&[5, 9])
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Heard {
+    /// 鼠标连上或断开
+    Link,
+    /// 用鼠标上的按键换了 DPI 或回报率
+    Changed,
 }
 
-/// 鼠标连上或断开时，接收器会主动发通知，每收到一次就调用 `heard`。
+/// 接收器发来的通知：5 号报告，第二个字节是事件编号
+fn heard_in(r: &[u8]) -> Option<Heard> {
+    match r {
+        [5, 9, ..] => Some(Heard::Link),
+        [5, 2 | 88, ..] => Some(Heard::Changed),
+        _ => None,
+    }
+}
+
+/// 接收器会主动发通知，每收到一条面板关心的就调用 `heard`。
 /// 刚开始听时也调用一次，补上之前没听到的；听不了时每两秒调用一次。不会返回，要放在单独的线程里。
-pub fn listen(heard: impl Fn()) -> ! {
+pub fn listen(heard: impl Fn(Heard)) -> ! {
     loop {
         let events = candidates().iter().filter(|h| !h.wired()).find_map(Hid::open_events);
-        heard();
+        heard(Heard::Link);
         if let Some((h, mut r)) = events {
             // 一直等到下一条通知；拔掉接收器时会读失败
             while unsafe { ReadFile(h.0, r.as_mut_ptr(), r.len() as u32, &mut 0, null_mut()) } != 0 {
-                if is_link_event(&r) {
-                    heard();
+                if let Some(what) = heard_in(&r) {
+                    heard(what);
                 }
             }
         }
@@ -172,14 +184,15 @@ impl Link for Hid {
 
 #[cfg(test)]
 mod tests {
-    use super::is_link_event;
+    use super::{Heard::*, heard_in};
 
-    /// 真鼠标关机再开机时，接收器发来的几条通知
+    /// 除了换回报率那条，都是真鼠标的接收器发来过的
     #[test]
-    fn link_events() {
-        assert!(is_link_event(&[5, 9, 2, 1, 0])); // 断开
-        assert!(is_link_event(&[5, 9, 3, 1, 0])); // 连上
-        assert!(!is_link_event(&[5, 2, 4, 0xB0, 4, 0xB0])); // 换 DPI
-        assert!(!is_link_event(&[5, 0x31, 0x91, 0, 0, 1])); // 电量
+    fn notifications() {
+        assert_eq!(heard_in(&[5, 9, 2, 1, 0]), Some(Link)); // 断开
+        assert_eq!(heard_in(&[5, 9, 3, 1, 0]), Some(Link)); // 连上
+        assert_eq!(heard_in(&[5, 2, 4, 0xB0, 4, 0xB0]), Some(Changed)); // 换 DPI
+        assert_eq!(heard_in(&[5, 88, 8]), Some(Changed)); // 换回报率
+        assert_eq!(heard_in(&[5, 0x31, 0x91, 0, 0, 1]), None); // 电量
     }
 }
