@@ -320,12 +320,13 @@ struct Emu {
 impl Emu {
     fn new(product: &'static Product, patched: bool, link: &str) -> Self {
         use std::process::*;
-        let updater = crate::patch::tests::updater(product.firmware);
-        let mut image = product.firmware.extract_image(&updater).unwrap();
+        let firmware = product.firmware.unwrap();
+        let updater = crate::patch::tests::updater(firmware);
+        let mut image = firmware.extract_image(&updater).unwrap();
         if patched {
-            image = product.firmware.patch_image(&image).unwrap();
+            image = firmware.patch_image(&image).unwrap();
         }
-        let path = std::env::temp_dir().join(format!("{}-{}-{patched}-{link}.bin", product.firmware.stem, std::process::id()));
+        let path = std::env::temp_dir().join(format!("{}-{}-{patched}-{link}.bin", firmware.stem, std::process::id()));
         std::fs::write(&path, image).unwrap();
         let script = if product.trio { "emu_trio.py" } else { "emu.py" };
         let python = std::env::var("VV4_PYTHON").expect("设置 VV4_PYTHON 为装了 unicorn 的 python");
@@ -401,7 +402,7 @@ fn trio_end_to_end(product: &'static Product, limits: [(u32, u32); 3]) {
             let mut emu = Emu::new(product, patched, link);
             let mut m = Mouse(&mut emu);
             let info = m.info().unwrap();
-            let version = if patched { vv4_firmware::VERSION } else { product.firmware.stock };
+            let version = if patched { vv4_firmware::VERSION } else { product.firmware.unwrap().stock };
             assert_eq!((info.version, info.max_rate), (version, listed), "{case}");
             let now = m.settings();
             assert_eq!((now.rate, now.sleep_s, now.slot), (Some(1000), Some(300), patched.then_some(Slot::EMPTY)), "{case}");
@@ -563,7 +564,7 @@ fn deathadder_v4_pro_hooks() {
         edits: &EDITS, select: SELECT, mode: CURRENT_MODE, link: LINK, plugged: 4, threshold: THRESHOLD, battery: BATTERY,
         setup: Some((READY, 1)),
         // 传感器复位、高速模式、睡醒、换连接方式
-        runs: &[("e084b08 0", true), ("e083794 0", true), ("e0847f0 0", false), ("e0802e4 0 1", false)],
+        runs: &[("e084c94 0", true), ("e083920 0", true), ("e08497c 0", false), ("e080470 0 1", false)],
     });
 }
 #[test]

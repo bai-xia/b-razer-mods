@@ -211,13 +211,13 @@ class DeathAdderV4Pro(Mouse):
     CPU, STOP, CHIP = UC_CPU_ARM_CORTEX_M33, 0x0E1F0000, 0x59
     MEMORY = [(0x0E000000, 0x200000), (0x0FFFE000, 0x2000), (0x23000000, 0x80000), (0x2F000000, 0x1000000),
               (0x40000000, 0x20000000), (0xE0000000, 0x200000)]
-    RESET, KERNEL = 0x0E089C2C, 0x0E089EF0          # 复位入口；搬完内存、准备进内核的地方
-    PAYLOAD, SENSOR = (0x0E07CC50, 1312), (0x0E097698, 0x0E097550)
-    DISPATCH, LOAD, LOD_INIT = 0x0E07D170, 0x0E07D23C, 0x0E080674
-    AFTER = 0x0E07D6D8                              # 主循环每圈都调：把 DPI 写进传感器，参数 0 时马上存盘
-    PENDING, REPORT = 0x23007715, 0x23003EFC
-    LINK, USB_FAST, HUB_FAST = 0x23007723, 0x2300779E, 0x23007771  # 1 无线 4 有线；鼠标 / 接收器跑在高速 USB
-    RADIO_UP, USB_UP, VBUS, BATTERY = 0x2300777F, 0x230077A1, 0x230077A2, 0x23007733
+    RESET, KERNEL = 0x0E089DB8, 0x0E08A07C          # 复位入口；搬完内存、准备进内核的地方
+    PAYLOAD, SENSOR = (0x0E07CDDC, 1312), (0x0E0977F8, 0x0E0977A8)
+    DISPATCH, LOAD, LOD_INIT = 0x0E07D2FC, 0x0E07D3C8, 0x0E080800
+    AFTER = 0x0E07D864                              # 主循环每圈都调：把 DPI 写进传感器，参数 0 时马上存盘
+    PENDING, REPORT = 0x2300776D, 0x23003F3C
+    LINK, USB_FAST, HUB_FAST = 0x2300777B, 0x230077FA, 0x230077CD  # 1 无线 4 有线；鼠标 / 接收器跑在高速 USB
+    RADIO_UP, USB_UP, VBUS, BATTERY = 0x230077DB, 0x230077FD, 0x230077FE, 0x2300778B
 
     def boot(self):
         uc = self.uc
@@ -227,10 +227,10 @@ class DeathAdderV4Pro(Mouse):
         assert uc.reg_read(UC_ARM_REG_PC) == self.KERNEL, "启动搬运没有跑完"
         self.store = self.store or {}  # 编号 -> 内容，重启后还在
         self.locks = 0
-        for at, f in {0x0E07DE2C: self.nvs_read, 0x0E07DDFC: self.nvs_write, 0x2302AB40: self.sensor_write,
-                      0x2302A948: self.sensor_read, 0x2302AA40: self.sensor_read, 0x0E094C5C: lambda *_: self.lock(1),
-                      0x0E094D58: lambda *_: self.lock(-1), 0x0E096164: lambda *_: 0,
-                      0x2302BB64: lambda *_: 0, 0x2302BB98: lambda *_: 0}.items():  # 后两个开关 USB 帧同步的定时器
+        for at, f in {0x0E07DFB8: self.nvs_read, 0x0E07DF88: self.nvs_write, 0x2302AB44: self.sensor_write,
+                      0x2302A94C: self.sensor_read, 0x2302AA44: self.sensor_read, 0x0E094D84: lambda *_: self.lock(1),
+                      0x0E094E80: lambda *_: self.lock(-1), 0x0E09628C: lambda *_: 0,
+                      0x2302BB6C: lambda *_: 0, 0x2302BBA0: lambda *_: 0}.items():  # 后两个开关 USB 帧同步的定时器
             uc.mem_write(at, b"\x70\x47")  # bx lr
             uc.hook_add(UC_HOOK_CODE, self.stub, f, at, at)
         self.run(self.LOAD)
@@ -278,7 +278,7 @@ class DeathAdderV4Pro(Mouse):
         return self.store
 
 
-MODELS = {0x103DD: ViperV3Pro, 0x200103DD: DeathAdderV3Pro, 0x0E089C2D: DeathAdderV4Pro}  # 按复位向量认型号
+MODELS = {0x103DD: ViperV3Pro, 0x200103DD: DeathAdderV3Pro, 0x0E089DB9: DeathAdderV4Pro}  # 按复位向量认型号
 
 if __name__ == "__main__":
     sys.stdout.reconfigure(encoding="utf-8")

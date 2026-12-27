@@ -1,5 +1,5 @@
 //! 后台线程：独占 HID，界面只通过消息与它交互。刷机也在这里等待，因此刷机期间不会有任何 HID 读写。
-use crate::{art, hid, mouse::*, patch, sim::Sim};
+use crate::{art, hid, mouse::*, patch::{self, Firmware}, sim::Sim};
 use std::{fs, path::{Path, PathBuf}, process::Command, sync::{Arc, atomic::{AtomicU8, Ordering::Relaxed}, mpsc::*}, thread::sleep, time::Duration};
 
 pub enum Job {
@@ -10,8 +10,8 @@ pub enum Job {
     Demo(Option<bool>),
     Apply { to: Option<(&'static Product, bool)>, now: Box<Settings>, want: Box<Settings> },
     ReapplyLod(Lod),
-    DownloadUpdater(&'static Product),
-    UseUpdater(&'static Product, PathBuf),
+    DownloadUpdater(&'static Firmware),
+    UseUpdater(&'static Firmware, PathBuf),
     Flash(&'static Product, patch::Package),
 }
 pub struct State {
@@ -45,10 +45,10 @@ pub fn data_dir() -> PathBuf {
     PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_else(|| ".".into())).join("b-razer-mods")
 }
 /// 校验过的官方更新器副本
-pub fn updater_path(p: &Product) -> PathBuf {
-    let name = match p.firmware.stem {
+pub fn updater_path(firmware: &Firmware) -> PathBuf {
+    let name = match firmware.stem {
         "vv4" => "official-updater.exe".into(), // 旧版本就用这个名字，免得已经下载过的又下一遍
-        stem => format!("official-updater-{stem}.exe"),
+        stem => format!("official-updater-{stem}-{}.exe", firmware.release()), // 官方出了新版，旧的就不算数
     };
     data_dir().join(name)
 }
@@ -201,16 +201,17 @@ impl Worker {
             Job::ReapplyLod(l) => {
                 self.mouse().and_then(|mut m| m.set_lod(&l).map_err(text)).map(|_| "抬起高度已重新生效".into())
             }
-            Job::DownloadUpdater(product) => {
+            Job::DownloadUpdater(firmware) => {
                 self.send(Msg::Busy("正在下载更新器…"));
-                download_updater(product).map(|_| "更新器已下载".into())
+                download_updater(firmware).map(|_| "更新器已下载".into())
             }
-            Job::UseUpdater(product, path) => use_updater(product, &path).map(|_| "更新器校验通过".into()),
+            Job::UseUpdater(firmware, path) => use_updater(firmware, &path).map(|_| "更新器校验通过".into()),
             Job::Flash(product, pkg) => {
                 self.send(Msg::Busy("等待更新器关闭…"));
-                match &self.port {
-                    Some(Port::Sim(_)) => Err("演示模式不能刷机".into()),
-                    _ => flash(product, pkg).and_then(|(before, logged)| verify_flash(product, pkg, before, logged)),
+                match (&self.port, product.firmware) {
+                    (Some(Port::Sim(_)), _) => Err("演示模式不能刷机".into()),
+                    (_, None) => Err("没有这款鼠标的固件".into()),
+                    (_, Some(f)) => flash(product, f, pkg).and_then(|(before, logged)| verify_flash(product, f, pkg, before, logged)),
                 }
             }
         };
@@ -231,11 +232,11 @@ fn io(what: &str) -> impl Fn(std::io::Error) -> String + '_ {
     move |e| format!("{what}：{e}")
 }
 
-pub fn use_updater(product: &Product, path: &Path) -> std::result::Result<(), String> {
+pub fn use_updater(firmware: &Firmware, path: &Path) -> std::result::Result<(), String> {
     let bytes = fs::read(path).map_err(io("读取更新器失败"))?;
-    product.firmware.check_updater(&bytes)?;
+    firmware.check_updater(&bytes)?;
     fs::create_dir_all(data_dir()).map_err(io("创建数据目录失败"))?;
-    fs::write(updater_path(product), bytes).map_err(io("保存更新器失败"))
+    fs::write(updater_path(firmware), bytes).map_err(io("保存更新器失败"))
 }
 
 /// 用 Windows 自带的 curl 下载。内容对不对由调用的地方用 SHA-256 把关。
@@ -253,15 +254,15 @@ pub fn fetch(url: &str, to: &Path) -> std::result::Result<(), String> {
     Ok(())
 }
 
-fn download_updater(product: &Product) -> std::result::Result<(), String> {
+fn download_updater(firmware: &Firmware) -> std::result::Result<(), String> {
     let tmp = data_dir().join("download.tmp");
-    fetch(product.firmware.url, &tmp)?;
-    let result = use_updater(product, &tmp);
+    fetch(firmware.url, &tmp)?;
+    let result = use_updater(firmware, &tmp);
     let _ = fs::remove_file(&tmp);
     result
 }
 
-/// Viper V4 Pro 的更新器每刷成一次就在日志里记一行，日志只增不减。返回一共记了几次；另外三款不写日志，返回 None。
+/// Viper V4 Pro 的更新器每刷成一次就在日志里记一行，日志只增不减。返回一共记了几次；另外三款的日志里没有这个，返回 None。
 fn upgrades_logged(product: &Product) -> Option<usize> {
     if product.trio {
         return None;
@@ -272,7 +273,7 @@ fn upgrades_logged(product: &Product) -> Option<usize> {
 }
 
 /// 生成刷机包并运行它，直到它退出。返回刷机前的固件版本，以及当时的 `upgrades_logged`。
-fn flash(product: &Product, pkg: patch::Package) -> std::result::Result<([u8; 3], Option<usize>), String> {
+fn flash(product: &Product, firmware: &Firmware, pkg: patch::Package) -> std::result::Result<([u8; 3], Option<usize>), String> {
     let mut found = hid::discover();
     found.retain(|h| h.product() == product);
     if !found.iter().any(|h| h.wired()) {
@@ -287,7 +288,7 @@ fn flash(product: &Product, pkg: patch::Package) -> std::result::Result<([u8; 3]
         .ok_or("读不到固件版本")?;
     // 刷机包的版本号被抬高了，更新器自己不会再拦住“用旧固件覆盖更新的官方固件”
     // 补丁自己的版本号总能刷，哪怕补丁不应答：那正是要刷回原厂的时候
-    if before > product.firmware.stock && before != vv4_firmware::VERSION && !patched {
+    if before > firmware.stock && before != vv4_firmware::VERSION && !patched {
         let v = patch::version_string(before);
         return Err(format!("不支持固件 v{v}"));
     }
@@ -296,10 +297,10 @@ fn flash(product: &Product, pkg: patch::Package) -> std::result::Result<([u8; 3]
     if ["Razer Synapse 3.exe", "RazerAppEngine"].iter().any(|n| tasks.contains(n)) {
         return Err("请先从托盘退出 Razer Synapse".into());
     }
-    let updater = fs::read(updater_path(product)).map_err(io("请先准备官方更新器"))?;
-    let name = product.firmware.file_name(pkg);
+    let updater = fs::read(updater_path(firmware)).map_err(io("请先准备官方更新器"))?;
+    let name = firmware.file_name(pkg);
     let exe = data_dir().join(&name);
-    fs::write(&exe, product.firmware.build(pkg, &updater)?).map_err(io("保存刷机包失败"))?;
+    fs::write(&exe, firmware.build(pkg, &updater)?).map_err(io("保存刷机包失败"))?;
     // 更新器会把自己解压到 %TEMP% 下的同名位置，残留的旧文件会让它静默退出。
     // 先整体改名：若上次的更新器仍在运行，改名会失败，它的文件一个都不会被动到。
     let temp = |ext: &str| std::env::temp_dir().join(name.replace(".exe", ext));
@@ -319,21 +320,21 @@ fn flash(product: &Product, pkg: patch::Package) -> std::result::Result<([u8; 3]
 
 /// 等鼠标重启并重新枚举，再核对它上报的固件版本。
 /// 更新器自己最多等约 80 秒；这里等得更久，免得在鼠标还在写固件时就叫用户拔线。
-fn verify_flash(product: &Product, pkg: patch::Package, before: [u8; 3], logged: Option<usize>) -> std::result::Result<String, String> {
+fn verify_flash(product: &Product, firmware: &Firmware, pkg: patch::Package, before: [u8; 3], logged: Option<usize>) -> std::result::Result<String, String> {
     for _ in 0..45 {
         sleep(Duration::from_secs(2));
         let info = hid::discover().iter_mut().filter(|h| h.product() == product && h.wired()).find_map(|h| Mouse(h).info().ok());
         if let Some(i) = info {
             let logged = logged.map(|n| upgrades_logged(product) > Some(n));
-            return flash_result(product.firmware.device_version(pkg), before, i.version, logged);
+            return flash_result(firmware.device_version(pkg), before, i.version, logged);
         }
     }
     // 另外三款里有两款刷到一半会停在刷机模式，面板认不出来，但更新器能接着刷
-    let exe = data_dir().join(product.firmware.file_name(pkg));
+    let exe = data_dir().join(firmware.file_name(pkg));
     Err(if product.trio { format!("鼠标未连接。没刷完的话，插着线再运行一次 {}", exe.display()) } else { "鼠标未连接".into() })
 }
 
-/// 重刷同一个版本时，刷入前后的版本号一样，只能看更新器的日志；`logged` 是 None 就是没有日志可看。
+/// 重刷同一个版本时，刷入前后的版本号一样，只能看更新器的日志；`logged` 是 None 就是日志里看不出来。
 pub fn flash_result(want: [u8; 3], before: [u8; 3], now: [u8; 3], logged: Option<bool>) -> std::result::Result<String, String> {
     let v = patch::version_string(now);
     match logged {

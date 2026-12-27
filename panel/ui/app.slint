@@ -118,6 +118,7 @@ export global S {
     in property <[Choice]> usages;
     in property <[Choice]> led-choices;
 
+    in property <bool> patchable;       // 有官方固件可以打补丁
     in property <bool> updater;
     in property <string> release;       // 官方更新器的版本
     in property <string> updater-size;
@@ -261,7 +262,7 @@ component Rail inherits Rectangle {
             padding-top: 10px;
             spacing: 2px;
             accessible-role: tab-list;
-            Nav { page: 0; text: "传感器"; icon: @image-url("icon/sensor.svg"); }
+            if S.patchable: Nav { page: 0; text: "传感器"; icon: @image-url("icon/sensor.svg"); }
             Nav { page: 1; text: "固件"; icon: @image-url("icon/chip.svg"); }
             Rectangle { height: 17px; Rectangle { height: 1px; background: T.line; } }
             Nav { page: 2; text: "性能"; icon: @image-url("icon/perf.svg"); }
@@ -481,7 +482,7 @@ component Performance inherits Scroll {
                         Dial { label: "落下时恢复追踪"; lo: 1; hi: 26; limit: S.land-top; value: S.land; changed(v) => { S.set(Item.land, 0, v); } }
                     }
                 }
-                if S.lod == 3 && !S.trio: HorizontalLayout {
+                if S.lod == 3 && S.patchable && !S.trio: HorizontalLayout {
                     spacing: 16px;
                     Hint { text: "每次开机后要点一次"; vertical-alignment: center; horizontal-stretch: 1; }
                     VerticalLayout { alignment: center; Button { text: "重新生效"; enabled: S.ready && S.lod-saved; clicked => { S.act(Act.reapply, 0); } } }
@@ -1092,7 +1093,7 @@ component Firmware inherits Scroll {
             Step {
                 number: 1;
                 name: "用数据线连接鼠标";
-                hint: "退出 Razer Synapse，拔掉接收器";
+                hint: "退出 Razer Synapse（包括网页版），拔掉接收器";
                 done: plugged;
             }
             Rule { }
@@ -1255,7 +1256,13 @@ export component Main inherits Window {
                     Text { text: "没有读到传感器设置"; font-size: 20px; font-weight: 700; color: T.text; horizontal-alignment: center; }
                     HorizontalLayout { alignment: center; Button { text: "重新读取"; enabled: S.idle; clicked => { S.act(Act.refresh, 0); } } }
                 }
-                if S.page == 1: Firmware { }
+                if S.page == 1 && S.patchable: Firmware { }
+                if S.page == 1 && !S.patchable: VerticalLayout {
+                    alignment: center;
+                    spacing: 8px;
+                    Text { text: "还没有固件补丁"; font-size: 20px; font-weight: 700; color: T.text; horizontal-alignment: center; }
+                    Text { text: "雷蛇还没发布这款鼠标的固件"; color: T.dim; horizontal-alignment: center; }
+                }
                 if !bare && S.page == 2: Performance { }
                 if !bare && S.page == 3: Dynamic { }
                 if !bare && S.page == 4: Keys { }

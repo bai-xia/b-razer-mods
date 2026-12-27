@@ -21,24 +21,29 @@ pub struct Product {
     pub tuning: bool,
     /// 固件补丁用 `trio` 那套传感器设置，而不是毒蝰 V4 Pro 的。没在真鼠标上试过。
     pub trio: bool,
-    pub firmware: &'static Firmware,
+    /// 官方还没发布固件的就没有补丁，只能改基本设置
+    pub firmware: Option<&'static Firmware>,
 }
-pub static PRODUCTS: [Product; 4] = [
+pub static PRODUCTS: [Product; 5] = [
     Product {
         name: "Viper V4 Pro", wired: 0x00E5, receiver: 0x00E6, max_dpi: 50000, max_rate: 8000,
-        picture: true, leds: true, tuning: true, trio: false, firmware: &patch::VIPER_V4_PRO,
+        picture: true, leds: true, tuning: true, trio: false, firmware: Some(&patch::VIPER_V4_PRO),
     },
     Product {
         name: "Viper V3 Pro", wired: 0x00C0, receiver: 0x00C1, max_dpi: 35000, max_rate: 8000,
-        picture: false, leds: false, tuning: true, trio: true, firmware: &patch::VIPER_V3_PRO,
+        picture: false, leds: false, tuning: true, trio: true, firmware: Some(&patch::VIPER_V3_PRO),
     },
     Product {
         name: "DeathAdder V4 Pro", wired: 0x00BE, receiver: 0x00BF, max_dpi: 45000, max_rate: 8000,
-        picture: false, leds: true, tuning: true, trio: true, firmware: &patch::DEATHADDER_V4_PRO,
+        picture: false, leds: true, tuning: true, trio: true, firmware: Some(&patch::DEATHADDER_V4_PRO),
     },
     Product {
         name: "DeathAdder V3 Pro", wired: 0x00B6, receiver: 0x00B7, max_dpi: 30000, max_rate: 1000,
-        picture: false, leds: false, tuning: false, trio: true, firmware: &patch::DEATHADDER_V3_PRO,
+        picture: false, leds: false, tuning: false, trio: true, firmware: Some(&patch::DEATHADDER_V3_PRO),
+    },
+    Product {
+        name: "DeathAdder V4 Pro\n碳纤维版", wired: 0x00EF, receiver: 0x00F0, max_dpi: 50000, max_rate: 8000,
+        picture: false, leds: true, tuning: true, trio: false, firmware: None,
     },
 ];
 impl PartialEq for Product {
@@ -753,6 +758,9 @@ impl Mouse<'_> {
     // ---- 固件补丁 0B:86 ----
 
     fn hook(&mut self, args: &[u8]) -> Result<Args> {
+        if self.0.product().firmware.is_none() {
+            return Err(Error::Status(5)); // 没有补丁，不知道原厂固件会拿这条命令做什么
+        }
         let a = self.cmd(0x0B, 0x86, args)?;
         if a[0] == ACK { Ok(a) } else { Err(Error::Status(5)) }
     }

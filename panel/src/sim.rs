@@ -104,7 +104,7 @@ impl Sim {
         match (class, cmd) {
             (0x00, 0xB8) => a[0] = !self.off as u8,
             (0x00, 0x86) => a[..3].fill(0), // 黑色款
-            (0x00, 0x87) => a[..3].copy_from_slice(if self.hook.is_some() { &vv4_firmware::VERSION } else { &self.product.firmware.stock }),
+            (0x00, 0x87) => a[..3].copy_from_slice(&if self.hook.is_some() { vv4_firmware::VERSION } else { self.product.firmware.map_or([1, 0, 0], |f| f.stock) }),
             (0x00, 0x93) => a[..4].copy_from_slice(&[1, 4, 1, 0]),
             (0x00, 0xC0 | 0x40) if self.old_rate() => return Err(5),
             (0x00, 0x85 | 0x05) if !self.old_rate() => return Err(5),

@@ -1,6 +1,6 @@
 //! 界面的控制层。界面本身在 ui/ 里，只负责显示和上报操作；草稿都在这里改。
 //! 按“应用”才写鼠标，重新写入传感器、清除自定义设置和刷机会立即执行。
-use crate::{art, mouse::*, patch::{Package, version_string}, worker::*};
+use crate::{art, mouse::*, patch::{Firmware, Package, version_string}, worker::*};
 use slint::{ComponentHandle, Model, ModelRc, SharedString, VecModel, winit_030::{EventResult, WinitWindowAccessor, winit}};
 use std::{cell::RefCell, path::Path, rc::Rc, result::Result, sync::mpsc::*};
 use vv4_firmware::{Slot, flag, trio};
@@ -106,10 +106,11 @@ fn choose(app: &Shared, what: Act) {
     let app = app.clone();
     app.borrow_mut().busy = Some("请选择文件"); // 免得连点两下打开两个
     app.borrow().sync();
+    let name = file_name(app.borrow().product());
     let _ = slint::spawn_local(async move {
         let json = |d: rfd::AsyncFileDialog| d.add_filter("设置", &["json"]);
         let file = match what {
-            Act::Export => json(dialog).set_file_name(format!("{}.json", app.borrow().product().name.to_lowercase().replace(' ', "-"))).save_file().await,
+            Act::Export => json(dialog).set_file_name(name).save_file().await,
             Act::Import => json(dialog).pick_file().await,
             _ => dialog.add_filter("官方更新器", &["exe"]).pick_file().await,
         };
@@ -120,8 +121,9 @@ fn choose(app: &Shared, what: Act) {
             (Act::Export, Some(f)) => a.export(f.path()),
             (Act::Import, Some(f)) => a.import(f.path()),
             (_, Some(f)) => {
-                let product = a.product();
-                a.start(Job::UseUpdater(product, f.path().into()));
+                if let Some(firmware) = a.product().firmware {
+                    a.start(Job::UseUpdater(firmware, f.path().into()));
+                }
             }
         }
         a.sync();
@@ -158,7 +160,7 @@ impl App {
             demo,
             parked: None,
             land: None,
-            updater: updater_path(&PRODUCTS[0]).exists(),
+            updater: has_updater(&PRODUCTS[0]),
             confirm: None,
         }));
         let a = app.clone();
@@ -209,7 +211,7 @@ impl App {
                     self.draft.follow(&self.base, &s.settings);
                     self.base = s.settings.clone();
                     self.settle();
-                    self.updater = updater_path(link.0).exists();
+                    self.updater = has_updater(link.0);
                 }
                 self.device = state;
                 self.busy = None;
@@ -217,7 +219,7 @@ impl App {
             Msg::Done(m) => {
                 self.message = m;
                 self.busy = None;
-                self.updater = updater_path(self.product()).exists();
+                self.updater = has_updater(self.product());
             }
             Msg::Art(edition, layer) => {
                 let Some(ui) = self.ui.upgrade() else { return };
@@ -298,7 +300,11 @@ impl App {
                     }
                 }
             }
-            Act::Download => self.start(Job::DownloadUpdater(self.product())),
+            Act::Download => {
+                if let Some(firmware) = self.product().firmware {
+                    self.start(Job::DownloadUpdater(firmware));
+                }
+            }
             Act::FlashStock => self.confirm = Some(Package::Rollback),
             Act::FlashCustom => self.confirm = Some(Package::Custom),
             Act::Confirm => {
@@ -560,11 +566,15 @@ impl App {
         s.set_tuning(product.tuning);
         s.set_three_leds(product.leds);
         s.set_max_dpi(product.max_dpi.into());
-        s.set_release(product.firmware.release().into());
-        s.set_updater_size(product.firmware.size.into());
-        s.set_stock_version(version_string(product.firmware.stock).into());
+        s.set_patchable(product.firmware.is_some());
+        if let Some(firmware) = product.firmware {
+            s.set_release(firmware.release().into());
+            s.set_updater_size(firmware.size.into());
+            s.set_stock_version(version_string(firmware.stock).into());
+        }
         s.set_patch_version(version_string(vv4_firmware::VERSION).into());
-        if !product.tuning && s.get_page() == 3 {
+        let page = s.get_page();
+        if !product.tuning && page == 3 || product.firmware.is_none() && page == 0 {
             s.set_page(2);
         }
         let max_rate = info.map_or(product.max_rate, |i| i.max_rate);
@@ -594,11 +604,11 @@ impl App {
         let named: Vec<_> = named.collect();
         s.set_pending(named.len() as i32);
         s.set_pending_text(named.join("、").into());
-        let ask = |p| {
+        let ask = |(p, firmware): (_, &Firmware)| {
             let kind = if p == Package::Custom { "固件补丁" } else { "原厂固件" };
-            format!("刷入{kind} v{}？", version_string(product.firmware.device_version(p)))
+            format!("刷入{kind} v{}？", version_string(firmware.device_version(p)))
         };
-        s.set_dialog(self.confirm.map_or(String::new(), ask).into());
+        s.set_dialog(self.confirm.zip(product.firmware).map_or(String::new(), ask).into());
         s.set_updater(self.updater && self.link.is_some());
 
         s.set_rate_was(was(&d.rate, &b.rate, |old, _| format!("{old} Hz")));
@@ -878,6 +888,16 @@ fn minutes(s: u16) -> String {
         (m, s) => format!("{m} 分 {s} 秒"),
     }
 }
+/// 这款鼠标的官方更新器已经准备好
+fn has_updater(product: &Product) -> bool {
+    product.firmware.is_some_and(|f| updater_path(f).exists())
+}
+
+/// 导出时默认的文件名
+fn file_name(product: &Product) -> String {
+    format!("{}.json", product.name.to_lowercase().replace(char::is_whitespace, "-"))
+}
+
 /// 改过还没应用时，说明鼠标里现在的值；没改过是空
 fn was<T: PartialEq>(now: &Option<T>, old: &Option<T>, text: impl Fn(&T, &T) -> String) -> SharedString {
     match (old, now) {
@@ -1277,6 +1297,28 @@ mod tests {
         assert_eq!(mode_diff((8000, true), (1000, true)), "8000 Hz");
         assert_eq!(mode_diff((8000, false), (8000, true)), "帧同步关");
         assert_eq!(mode_diff((8000, false), (1000, true)), "8000 Hz，帧同步关");
+    }
+
+    /// 没有官方固件的鼠标：不显示传感器页，固件页没有刷机按钮，其他设置照常
+    #[test]
+    fn carbon_pages() {
+        let carbon = PRODUCTS.iter().find(|p| p.firmware.is_none()).unwrap();
+        let t = Desk::new();
+        let has = |label: &str| ElementHandle::find_by_accessible_label(&t.ui, label).next().is_some();
+        t.page(0);
+        let mut sim = Sim::new(true, true); // 就算有应答，也不发补丁命令
+        sim.product = carbon;
+        let mut m = Mouse(&mut sim);
+        let state = State { info: m.info().unwrap(), settings: m.settings(), sensor: None };
+        assert_eq!(state.settings.slot, None);
+        t.receive(Msg::State(Ok(Box::new(state))));
+        assert_eq!(t.ui.global::<S>().get_page(), 2);
+        assert!(has("旋转角度") && !has("传感器"));
+        t.page(1);
+        assert!(has("还没有固件补丁") && !has("从官网下载") && !has("刷入补丁…"));
+        t.app.borrow_mut().act(Act::Download, 0);
+        assert!(t.sent.try_recv().is_err());
+        assert_eq!(file_name(carbon), "deathadder-v4-pro-碳纤维版.json");
     }
 
     /// 另外三款：没有的设置不出现，值是这几款自己的；刷机前要说明没在真鼠标上试过

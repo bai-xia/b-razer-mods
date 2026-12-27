@@ -67,11 +67,11 @@ pub static VIPER_V3_PRO: Firmware = Firmware {
 };
 pub static DEATHADDER_V4_PRO: Firmware = Firmware {
     stem: "dav4",
-    url: "https://dl.razerzone.com/drivers/DeathAdderV4Pro/win/001FC6257DD99E4A44AD465DCDC69CDC/DeathAdderV4Pro_00BF00BE_FirmwareUpdater_v1.20.00_r1.exe",
-    size: "5.5 MB",
-    stock: [1, 20, 0],
-    sha: "e1c7a62adb7e98ff02f68bc7458a95a6cbfc0da90a4f1e8e1881d5eace783856",
-    image_sha: "c817c565857059f19092737922aa43c8e1badf0701b675c777a6e721e486af48",
+    url: "https://dl.razerzone.com/drivers/DeathAdderV4Pro/win/78E688C3C8B6E0247BC725357021C444/DeathAdderV4Pro_00BF00BE_FirmwareUpdater_v1.21.00_r1.exe",
+    size: "6.0 MB",
+    stock: [1, 21, 0],
+    sha: "9a29659c35510d86186570f3ccfff8e6320a71414cec37c99dcd6dbeba1a8717",
+    image_sha: "bbd18ebd210dd7aeef8839c77d169c399e106441988d41aadb9f403a08b246bf",
     zip: 0x1_FA45,
     pieces: Pieces::Suit(525),
     payload: payload!("deathadder-v4-pro"),
@@ -98,7 +98,7 @@ const RESOURCES: &str = "DeviceUpdater.resources";
 const TRAILER: usize = 0xE_5FE8;
 
 /// 炼狱蝰蛇 V4 Pro 的 SUIT 包里，射频核镜像的位置
-const RADIO: Range<usize> = 0x622..0x3_1776;
+const RADIO: Range<usize> = 0x622..0x3_18E6;
 /// 包里只有摘要，没有雷蛇的签名。(被摘要的内容, 它的 SHA-256 写在哪些地方)，从里到外。
 const SUIT_DIGESTS: [(Range<usize>, &[usize]); 3] = [
     (RADIO, &[0x45C, 0x4BE, 0x53A]),
@@ -118,8 +118,8 @@ pub fn sha(data: &[u8]) -> String {
 
 /// 这是哪款鼠标的官方更新器
 pub fn identify(updater: &[u8]) -> Res<&'static Firmware> {
-    let all = crate::mouse::PRODUCTS.iter().map(|p| p.firmware);
-    all.into_iter().find(|f| f.check_updater(updater).is_ok()).ok_or_else(|| "不是受支持的官方更新器".into())
+    let mut all = crate::mouse::PRODUCTS.iter().filter_map(|p| p.firmware);
+    all.find(|f| f.check_updater(updater).is_ok()).ok_or_else(|| "不是受支持的官方更新器".into())
 }
 
 /// Thumb-2 `bl`
@@ -480,7 +480,7 @@ pub mod tests {
     #[test]
     fn versions() {
         assert!(version_string(PACKAGE_VERSION) > version_string(VERSION));
-        for f in PRODUCTS.iter().map(|p| p.firmware) {
+        for f in PRODUCTS.iter().filter_map(|p| p.firmware) {
             assert!(f.file_name(Package::Custom).contains("6.94.20"));
             assert!(f.file_name(Package::Rollback).contains(&version_string(f.stock)));
             assert!(f.release().starts_with("v") && f.release().len() == 11, "{}", f.release());
