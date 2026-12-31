@@ -431,7 +431,7 @@ impl Emu {
         if patched {
             image = firmware.patch_image(&image).unwrap();
         }
-        let path = std::env::temp_dir().join(format!("{}-{}-{patched}-{link}.bin", firmware.stem, std::process::id()));
+        let path = std::env::temp_dir().join(format!("{}-{}-{:?}-{patched}-{link}.bin", firmware.stem, std::process::id(), std::thread::current().id()));
         std::fs::write(&path, image).unwrap();
         let script = if product.trio { "emu_trio.py" } else { "emu.py" };
         let python = std::env::var("VV4_PYTHON").expect("设置 VV4_PYTHON 为装了 unicorn 的 python");
