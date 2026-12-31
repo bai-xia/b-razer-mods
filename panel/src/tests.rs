@@ -193,7 +193,7 @@ fn deathadder_v2_pro() {
     // 做不到的不写
     for bad in [
         Settings { slot: Some(trio::STOCK), ..back.clone() },
-        Settings { slot: Some(Slot { flags: flag::DOWNSHIFT, ..dav2::STOCK }), ..back.clone() },
+        Settings { slot: Some(Slot { flags: flag::NO_DOWNSHIFT, ..dav2::STOCK }), ..back.clone() },
         Settings { lod: Some(Lod::Asymmetric { lift: 12, land: 11 }), ..back.clone() },
     ] {
         assert!(matches!(m.apply(&back, &bad), Err((_, Error::Invalid(_)))), "{bad:?}");

@@ -103,7 +103,7 @@ impl Product {
             || if self.dav2() {
                 s.flags & !dav2::FLAGS == 0 && Slot { flags: 0, ..*s } == dav2::STOCK
             } else if self.trio {
-                s.fps == 0 && s.flags & (flag::ANGLE_SNAP | flag::DOWNSHIFT) == 0 && (follow || landing == (trio::NO_SMOOTHING, trio::NO_SMOOTHING))
+                s.fps == 0 && s.flags & (flag::ANGLE_SNAP | flag::NO_DOWNSHIFT) == 0 && (follow || landing == (trio::NO_SMOOTHING, trio::NO_SMOOTHING))
             } else {
                 !follow
             }

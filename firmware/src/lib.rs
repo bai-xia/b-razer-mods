@@ -30,7 +30,8 @@ pub mod op {
 pub mod flag {
     pub const DISABLE_REST: u8 = 0x01;
     pub const ANGLE_SNAP: u8 = 0x02;
-    pub const DOWNSHIFT: u8 = 0x04;
+    /// 不在低速时降 CPI。就是 b5:44 的 bit 6，传感器上电默认是 1，原厂固件从不改它；清零才会降。
+    pub const NO_DOWNSHIFT: u8 = 0x04;
     pub const SCAN_16K: u8 = 0x08;
     pub const SYNC_OFF: u8 = 0x10;
     pub const ALL: u8 = 0x1F;
@@ -66,7 +67,7 @@ impl Slot {
     /// 毒蝰 V4 Pro 原厂手感对应的取值，清槽时用它把寄存器写回去。
     pub const STOCK: Self = Self {
         magic: Self::MAGIC,
-        flags: flag::DISABLE_REST | flag::DOWNSHIFT,
+        flags: flag::DISABLE_REST | flag::NO_DOWNSHIFT,
         deadzone: 0x28,
         land_a: 0x02,
         land_b: 0x20,
@@ -140,7 +141,7 @@ fn replay(s: &mut impl Sensor, slot: Slot) -> Option<()> {
     modify(s, 0x40, 0x80, pick(flag::DISABLE_REST, 0x80))?;
     put(s, 0x56, pick(flag::ANGLE_SNAP, 0x0D))?;
     put(s, BANK, 5)?;
-    modify(s, 0x44, 0x40, pick(flag::DOWNSHIFT, 0x40))?;
+    modify(s, 0x44, 0x40, pick(flag::NO_DOWNSHIFT, 0x40))?;
     put(s, BANK, 6)?;
     modify(s, 0x6B, 0x3F, slot.deadzone)?;
     put(s, BANK, 12)?;

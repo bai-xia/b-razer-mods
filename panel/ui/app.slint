@@ -596,11 +596,6 @@ component Sensor inherits Scroll {
                         tip: "停住后要移动多少才有反应";
                         Dial { label: "静止死区"; lo: 0; hi: 63; from: self.stock; stock: S.trio ? 32 : 40; value: S.deadzone; changed(v) => { S.set(Item.deadzone, 0, v); } }
                     }
-                    if !S.trio: Line {
-                        title: "静止时降低 CPI";
-                        tip: "鼠标不动时，传感器临时降低精度";
-                        Switch { label: "静止时降低 CPI"; on: S.downshift; enabled: S.ready; changed(v) => { S.set(Item.downshift, 0, v ? 1 : 0); } }
-                    }
                     Line {
                         title: "休息模式";
                         tip: "鼠标不动时减少采样，省电";
@@ -619,6 +614,11 @@ component Sensor inherits Scroll {
                         tip: S.landing-tip;
                         if S.trio: Switch { label: "落地平滑"; on: S.smooth; enabled: S.ready; changed(v) => { S.set(Item.landing, 0, v ? 1 : 0); } }
                         if !S.trio: Dial { label: "落地平滑"; lo: 0; hi: 32; from: 32; stock: 32; value: S.landing; changed(v) => { S.set(Item.landing, 0, v); } }
+                    }
+                    if !S.trio: Line {
+                        title: "低速时降低 CPI";
+                        tip: "DPI 很高时，慢慢移动会变得不跟手";
+                        Switch { label: "低速时降低 CPI"; on: S.downshift; enabled: S.ready; changed(v) => { S.set(Item.downshift, 0, v ? 1 : 0); } }
                     }
                     if !S.trio || S.dav2: Line {
                         title: "直线修正";
@@ -679,9 +679,9 @@ component Offer inherits Scroll {
                 ] : [
                     { name: "", hint: "", stock: "原厂", ours: "补丁" },
                     { name: "静止死区", hint: "停住后要移动多少才有反应", stock: "40", ours: "0 到 63" },
-                    { name: "静止时降低 CPI", hint: "鼠标不动时，传感器临时降低精度", stock: "开", ours: "可关" },
                     { name: "休息模式", hint: "鼠标不动时减少采样，省电", stock: "关", ours: "可开" },
                     { name: "落地平滑", hint: "抬起再放下后，开头一段的平滑", stock: "32", ours: "0 到 32" },
+                    { name: "低速时降低 CPI", hint: "DPI 很高时，慢慢移动会变得不跟手", stock: "关", ours: "可开" },
                     { name: "直线修正", hint: "把接近水平或竖直的移动拉直", stock: "关", ours: "可开" },
                     { name: "扫描率", hint: "传感器每秒采样的次数", stock: "跟随回报率", ours: "最高 16000 Hz" },
                     { name: "帧同步", hint: "让传感器采样和回报对齐", stock: "开", ours: "可关" },

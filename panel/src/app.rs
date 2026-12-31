@@ -465,7 +465,7 @@ impl App {
                     Item::Landing if n == was.land_b as i32 => (s.land_a, s.land_b) = (was.land_a, was.land_b),
                     Item::Landing => (s.land_a, s.land_b) = landing_regs(n.clamp(0, 32) as u8),
                     Item::Rest => set(&mut s.flags, flag::DISABLE_REST, !on),
-                    Item::Downshift => set(&mut s.flags, flag::DOWNSHIFT, on),
+                    Item::Downshift => set(&mut s.flags, flag::NO_DOWNSHIFT, !on),
                     Item::Snap => set(&mut s.flags, flag::ANGLE_SNAP, on),
                     Item::Sync => set(&mut s.flags, flag::SYNC_OFF, !on),
                     _ => {
@@ -547,11 +547,11 @@ impl App {
                 let bits = match item {
                     Item::Deadzone => {
                         s.deadzone = was.deadzone;
-                        flag::DOWNSHIFT | flag::DISABLE_REST
+                        flag::DISABLE_REST
                     }
                     Item::Landing => {
                         (s.land_a, s.land_b) = (was.land_a, was.land_b);
-                        flag::ANGLE_SNAP
+                        flag::NO_DOWNSHIFT | flag::ANGLE_SNAP
                     }
                     _ => {
                         s.fps = was.fps;
@@ -743,18 +743,18 @@ impl App {
         let flip = |bit, name: &str, invert| (has(&now, bit) != has(&old, bit), format!("{name}{}", on_off(has(&old, bit) != invert)));
         s.set_still_was(differing([
             (now.deadzone != old.deadzone, format!("死区 {}", old.deadzone)),
-            flip(flag::DOWNSHIFT, "降 CPI ", false),
             flip(flag::DISABLE_REST, "休息模式", true),
         ]));
         s.set_motion_was(differing([
             ((now.land_a, now.land_b) != (old.land_a, old.land_b), format!("平滑 {}", landing(product, &old))),
+            flip(flag::NO_DOWNSHIFT, "降 CPI ", true),
             flip(flag::ANGLE_SNAP, "直线修正", false),
         ]));
         s.set_deadzone(now.deadzone.into());
         s.set_landing(now.land_b.into());
         s.set_smooth(now.land_a == trio::FOLLOW);
         s.set_rest(!has(&now, flag::DISABLE_REST));
-        s.set_downshift(has(&now, flag::DOWNSHIFT));
+        s.set_downshift(!has(&now, flag::NO_DOWNSHIFT));
         s.set_snap(has(&now, flag::ANGLE_SNAP));
         let scans = scans(product);
         let scan = |s: &Slot| scans.iter().position(|c| (c.0, c.1) == (s.fps, has(s, flag::SCAN_16K)));
@@ -890,12 +890,12 @@ fn slot_parts(p: &Product, slot: Option<Slot>) -> [(&'static str, String); 7] {
     let s = slot.filter(Slot::active).unwrap_or(p.stock_slot());
     let has = |bit| s.flags & bit != 0;
     let scan = scans(p).iter().find(|c| (c.0, c.1) == (s.fps, has(flag::SCAN_16K))).map_or("其他组合", |c| c.2);
-    // 这款没有的项目永远是“关”，不会被当成改动
+    // 这款没有的项目和原厂值总是一样，不会被当成改动
     [
         ("静止死区", s.deadzone.to_string()),
-        ("静止时降低 CPI", on_off(has(flag::DOWNSHIFT)).into()),
         ("休息模式", on_off(!has(flag::DISABLE_REST)).into()),
         ("落地平滑", landing(p, &s)),
+        ("低速时降低 CPI", on_off(!has(flag::NO_DOWNSHIFT)).into()),
         ("直线修正", on_off(has(flag::ANGLE_SNAP)).into()),
         ("扫描率", scan.into()),
         ("帧同步", on_off(!has(flag::SYNC_OFF)).into()),
@@ -1326,10 +1326,12 @@ mod tests {
         t.click(AccessibleRole::Switch, "休息模式"); // 原厂是关
         t.type_over("落地平滑", "2");
         t.click(AccessibleRole::Switch, "直线修正"); // 原厂是关
-        assert_eq!(slot().flags & (flag::DISABLE_REST | flag::ANGLE_SNAP), flag::ANGLE_SNAP);
-        assert_eq!(t.ui.global::<S>().get_pending(), 4);
+        assert!(!t.ui.global::<S>().get_downshift());
+        t.click(AccessibleRole::Switch, "低速时降低 CPI"); // 原厂是关
+        assert_eq!(slot().flags & (flag::DISABLE_REST | flag::ANGLE_SNAP | flag::NO_DOWNSHIFT), flag::ANGLE_SNAP);
+        assert_eq!(t.ui.global::<S>().get_pending(), 5);
         t.click(BUTTON, "静止时改回鼠标里的值");
-        assert_eq!((slot().deadzone, slot().land_b, t.ui.global::<S>().get_pending()), (20, 2, 2));
+        assert_eq!((slot().deadzone, slot().land_b, t.ui.global::<S>().get_pending()), (20, 2, 3));
         t.click(BUTTON, "移动时改回鼠标里的值");
         assert!(t.edited().is_empty());
 
@@ -1384,7 +1386,7 @@ mod tests {
             t.page(2);
             assert_eq!(has("旋转角度"), product.tuning);
             t.page(0);
-            assert!(!has("直线修正") && !has("静止时降低 CPI"));
+            assert!(!has("直线修正") && !has("低速时降低 CPI"));
             let slot = || t.draft().slot.unwrap();
             t.type_over("静止死区", "20");
             t.click(AccessibleRole::Switch, "落地平滑"); // 原厂是开
@@ -1454,7 +1456,7 @@ mod tests {
         assert!(!t.ui.global::<S>().get_actions().iter().any(|a| a.text == "切换板载档案"));
         on(1);
         t.page(0);
-        assert!(!has("静止死区") && !has("落地平滑") && !has("静止时降低 CPI"));
+        assert!(!has("静止死区") && !has("落地平滑") && !has("低速时降低 CPI"));
         t.click(AccessibleRole::Switch, "休息模式"); // 原厂睡醒后是开的
         t.click(AccessibleRole::Switch, "直线修正");
         t.click(AccessibleRole::RadioButton, "始终最高");

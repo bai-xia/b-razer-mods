@@ -75,7 +75,7 @@ fn inactive_slot_touches_nothing() {
 #[test]
 fn replay_trace() {
     let mut f = after_mode();
-    assert!(apply(&mut f, slot(flag::ALL & !flag::DOWNSHIFT, 0)));
+    assert!(apply(&mut f, slot(flag::ALL & !flag::NO_DOWNSHIFT, 0)));
     // 帧同步和 16K 不在这里处理，bank 24 的 0x40、0x41 一次都不碰
     assert_eq!(f.log, vec![
         ('w', 0, 0x7F, 0), ('r', 0, 0x40, 0x83), ('w', 0, 0x40, 0x83), ('w', 0, 0x56, 0x0D),
@@ -107,7 +107,7 @@ fn sync_steps() {
 #[test]
 fn reenter_when_needed() {
     let (off, fast) = (flag::SYNC_OFF, flag::SCAN_16K);
-    let feel = flag::DISABLE_REST | flag::ANGLE_SNAP | flag::DOWNSHIFT;
+    let feel = flag::DISABLE_REST | flag::ANGLE_SNAP | flag::NO_DOWNSHIFT;
     for (old, new, want) in [
         ((0, 0), (off, 0), true),               // 关帧同步
         ((off, 0), (off | fast, 4), true),      // 帧同步关着，换扫描率

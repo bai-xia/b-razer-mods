@@ -139,7 +139,7 @@ mod tests {
     #[test]
     fn bad_requests_do_nothing() {
         for (len, head) in [
-            (5, vec![op::STORE, 0]), (6, vec![op::STORE, flag::DOWNSHIFT]), (6, vec![op::STORE, 0x20]), (1, vec![op::STORE, flag::CLEAR]),
+            (5, vec![op::STORE, 0]), (6, vec![op::STORE, flag::NO_DOWNSHIFT]), (6, vec![op::STORE, 0x20]), (1, vec![op::STORE, flag::CLEAR]),
             (6, vec![op::STORE, 0, 1]), (6, vec![op::STORE, 0, 0, 0, 0, 1]), (4, vec![op::WRITE, 0, 0x40, 0]),
         ] {
             let mut f = fake();
